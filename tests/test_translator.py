@@ -540,6 +540,33 @@ class TestProgressEmits:
         assert sizes
         assert sizes[0] == 40
 
+    def test_stalled_request_does_not_block_batch_forever(self, monkeypatch):
+        """A worker that never returns (e.g. HTTP client ignoring its own
+        timeout) must not freeze translate_texts forever — it should give up
+        on the stuck one(s) and return with whatever did finish."""
+        import threading
+
+        t = GoogleTranslator(max_workers=4)
+        monkeypatch.setattr(t, "_STALL_TIMEOUT_FLOOR", 0.05)
+        monkeypatch.setattr(t, "_STALL_TIMEOUT_MULTIPLIER", 0.0)
+        never_returns = threading.Event()
+
+        def fake_request(text):
+            if "stuck" in text:
+                never_returns.wait(5)  # simulate a hung network call
+                raise AssertionError("should have been abandoned first")
+            return "translated"
+
+        t._request_translation = fake_request
+        texts = ["你好世界测试stuck段落", "你好世界测试fine段落"]
+        start = _time.monotonic()
+        results = t.translate_texts(texts)
+        elapsed = _time.monotonic() - start
+        never_returns.set()  # let the leaked worker thread finish, don't leak it past the test
+        assert elapsed < 5.0
+        assert results[1] == "translated"
+        assert results[0] == texts[0]  # fell back to source text, not stuck forever
+
     def test_mark_source_progress_tracks_lowest_in_flight(self):
         t = make_translator()
         t._mark_source_progress(10, inflight=True)

@@ -147,6 +147,12 @@ class GoogleTranslator(EngineRequestsMixin, TranslationCacheMixin):
     # Awkward-only batches stay small so the 4070 spends time generating
     # corrections, not rewriting the whole book.
     POLISH_BATCH_CHARS = 8000
+    # If no in-flight request finishes for this long, give up on the ones
+    # still stuck (client-side bug bypassing its own HTTP timeout, etc.)
+    # rather than block the batch — and the caller — forever. Tests shrink
+    # these to run fast.
+    _STALL_TIMEOUT_FLOOR = 120.0
+    _STALL_TIMEOUT_MULTIPLIER = 6.0
     DEFAULT_OLLAMA_URL = DEFAULT_OLLAMA_URL
     # Qwen2.5 3B: Apache-2.0, strong zh→en, ~2 GB, fine on CPU.
     # Untagged "qwen2.5" often resolves to 7B+; never auto-pull.
@@ -675,6 +681,17 @@ class GoogleTranslator(EngineRequestsMixin, TranslationCacheMixin):
                     return
                 inflight[executor.submit(_run_group, idxs)] = idxs
 
+        # A request's own HTTP timeout should end any stuck GET, but a client
+        # bug (e.g. curl_cffi ignoring its timeout) can block a worker forever.
+        # If *nothing at all* finishes for this long, stop waiting on the
+        # stuck ones so the download (and the server handling it) isn't
+        # frozen indefinitely; the stuck slots fall back to their source text.
+        stall_timeout = max(
+            self._STALL_TIMEOUT_FLOOR,
+            float(self.request_timeout or 15) * self._STALL_TIMEOUT_MULTIPLIER,
+        )
+        last_progress = time.monotonic()
+
         executor = concurrent.futures.ThreadPoolExecutor(max_workers=workers)
         try:
             _fill()
@@ -688,7 +705,19 @@ class GoogleTranslator(EngineRequestsMixin, TranslationCacheMixin):
                 )
                 self._emit_progress()
                 if not finished:
+                    if time.monotonic() - last_progress > stall_timeout:
+                        print(
+                            f"  {self._throttle_label()} stalled for "
+                            f"{stall_timeout:.0f}s with {len(inflight)} request(s) "
+                            "stuck; giving up on them for this pass."
+                        )
+                        for idxs in inflight.values():
+                            for i in idxs:
+                                results[i] = texts[i]
+                        inflight.clear()
+                        break
                     continue
+                last_progress = time.monotonic()
                 for future in finished:
                     idxs = inflight.pop(future)
                     try:
@@ -700,7 +729,9 @@ class GoogleTranslator(EngineRequestsMixin, TranslationCacheMixin):
                             results[i] = texts[i]
                 _fill()
         finally:
-            executor.shutdown(wait=True, cancel_futures=True)
+            # Stuck workers (see stall_timeout above) may never return; don't
+            # block the caller waiting on them — they're abandoned, not joined.
+            executor.shutdown(wait=False, cancel_futures=True)
             # Even when the pass fails, keep the translations that did come back.
             self._flush_persistent_cache()
         return results
