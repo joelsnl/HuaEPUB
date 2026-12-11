@@ -100,6 +100,35 @@ def release_memory() -> bool:
     return True
 
 
+def run_with_deadline(fn, *args, deadline: float, **kwargs):
+    """Run ``fn`` on a worker thread and give up waiting after ``deadline`` seconds.
+
+    A request's own HTTP timeout should end any stuck call, but a client-side bug
+    (curl_cffi not honoring it, a slow-loris host trickling bytes one read at a
+    time, each read under the limit) can still block the calling thread forever.
+    Raises ``TimeoutError`` instead of waiting past ``deadline``; the worker thread
+    is abandoned (daemon), not killed, matching the translator's stall watchdog
+    (``core/translator.py``). Named ``deadline`` (not ``timeout``) so it never
+    collides with a ``timeout`` keyword meant for ``fn`` itself.
+    """
+    box: dict = {}
+
+    def _run() -> None:
+        try:
+            box["result"] = fn(*args, **kwargs)
+        except BaseException as e:  # re-raised on the caller's thread
+            box["error"] = e
+
+    worker = threading.Thread(target=_run, daemon=True)
+    worker.start()
+    worker.join(deadline)
+    if worker.is_alive():
+        raise TimeoutError(f"Timed out after {deadline:.0f}s (stuck host)")
+    if "error" in box:
+        raise box["error"]
+    return box.get("result")
+
+
 _reported: Set[str] = set()
 _reported_lock = threading.Lock()
 

@@ -1,11 +1,48 @@
 """Tests for core.utils helpers."""
 
 import os
+import threading
+import time
+
+import pytest
 
 from core.utils import (
     format_bytes, format_count, format_eta, format_ratio, plural,
-    safe_filename, extract_urls, looks_like_url, sanitize_runtime_env,
+    safe_filename, extract_urls, looks_like_url, run_with_deadline,
+    sanitize_runtime_env,
 )
+
+
+class TestRunWithDeadline:
+    def test_returns_result_when_fast_enough(self):
+        assert run_with_deadline(lambda: 42, deadline=5.0) == 42
+
+    def test_reraises_the_wrapped_call_s_own_exception(self):
+        def boom():
+            raise ValueError("bad site")
+
+        with pytest.raises(ValueError, match="bad site"):
+            run_with_deadline(boom, deadline=5.0)
+
+    def test_gives_up_on_a_call_that_never_returns(self):
+        never_returns = threading.Event()
+
+        def stuck():
+            never_returns.wait(5)  # simulate a hung network call
+            raise AssertionError("should have been abandoned first")
+
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_with_deadline(stuck, deadline=0.05)
+        elapsed = time.monotonic() - start
+        never_returns.set()  # let the leaked worker thread finish, don't leak it past the test
+        assert elapsed < 5.0
+
+    def test_forwards_args_and_kwargs(self):
+        def add(a, b, *, c=0):
+            return a + b + c
+
+        assert run_with_deadline(add, 1, 2, c=3, deadline=5.0) == 6
 
 
 class TestFormatEta:

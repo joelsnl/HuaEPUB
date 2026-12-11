@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from core.library import LibraryEntry, new_chapters_since
 from core.parser import Chapter, get_parser_for_url
+from core.utils import run_with_deadline
 
 # Skip a network TOC fetch when we just checked this novel (seconds, not hours).
 TOC_FRESH_SECONDS = 90.0
@@ -28,6 +29,11 @@ MAX_HOST_WORKERS = 8
 # Library Check can fail closed faster than a chapter download.
 CHECK_TIMEOUT = (4, 10)
 CHECK_RETRIES = 2
+# A legitimate check (CHECK_RETRIES attempts, CHECK_TIMEOUT each, plus pagination
+# hops) finishes well under this. A client-side bug that bypasses CHECK_TIMEOUT
+# (curl_cffi not honoring it, a slow-loris host) must not hang the task slot, and
+# every other novel waiting on it, forever.
+TOC_FETCH_DEADLINE = 90.0
 
 
 def host_key(url: str) -> str:
@@ -220,6 +226,7 @@ def check_library_entry(
     force: bool = False,
     now: Optional[float] = None,
     max_age: float = TOC_FRESH_SECONDS,
+    fetch_deadline: float = TOC_FETCH_DEADLINE,
 ) -> dict:
     """Check one novel: fresh TOC cache or a TOC-only network fetch."""
     url = (entry.source_url or "").strip()
@@ -238,13 +245,19 @@ def check_library_entry(
             return error_status("Unsupported site")
         pool.wait_turn(url, parser)
         try:
-            chapters = fetch_toc_chapters(
+            chapters = run_with_deadline(
+                fetch_toc_chapters,
                 parser,
                 url,
                 until_url=entry.last_chapter_url,
                 until_count=entry.chapter_count,
+                deadline=fetch_deadline,
             )
         except Exception as e:
+            # The lock is released on the way out even on a timeout: the
+            # abandoned worker thread may still be using this host's parser,
+            # but holding the lock forever would also freeze every other
+            # novel on this host, which is worse.
             pool.mark_request(url, parser)
             return error_status(str(e))
         pool.mark_request(url, parser)
@@ -270,6 +283,7 @@ def run_library_check(
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
     max_workers: int = MAX_HOST_WORKERS,
+    fetch_deadline: float = TOC_FETCH_DEADLINE,
 ) -> Tuple[int, int]:
     """
     Check every library entry. Returns (novels_with_updates, total).
@@ -302,7 +316,8 @@ def run_library_check(
         emit_progress(entry)
         try:
             st = check_library_entry(
-                entry, cache, pool, force=force, now=now, max_age=max_age
+                entry, cache, pool, force=force, now=now, max_age=max_age,
+                fetch_deadline=fetch_deadline,
             )
         except Exception as e:
             st = error_status(str(e))
