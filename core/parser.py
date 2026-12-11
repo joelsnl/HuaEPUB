@@ -52,12 +52,22 @@ def create_http_session(*, ipv4: bool = False, pool_size: Optional[int] = None):
         pass
     if HTTP_CLIENT == "curl_cffi":
         curl_kw = {"impersonate": "chrome120"}
-        if ipv4:
-            try:
-                from curl_cffi import CurlOpt
-                curl_kw["curl_options"] = {CurlOpt.IPRESOLVE: _CURL_IPRESOLVE_V4}
-            except Exception:
-                pass
+        try:
+            from curl_cffi import CurlOpt
+            # A connection that is open but stalled (near-zero bytes/sec, e.g. a
+            # host serving a JS challenge page the client can't pass, or a
+            # slow-loris-style hang) does not always end on its own even though a
+            # per-request `timeout` is set — see core.utils.run_with_deadline's
+            # docstring. LOW_SPEED_LIMIT/TIME is libcurl's own, independent
+            # guard against exactly that: it aborts once the transfer rate drops
+            # below 1 byte/s for 30s straight, enforced inside libcurl's C
+            # transfer loop rather than by Python code waiting on the result.
+            curl_opts = {CurlOpt.LOW_SPEED_LIMIT: 1, CurlOpt.LOW_SPEED_TIME: 30}
+            if ipv4:
+                curl_opts[CurlOpt.IPRESOLVE] = _CURL_IPRESOLVE_V4
+            curl_kw["curl_options"] = curl_opts
+        except Exception:
+            pass
         try:
             return CurlSession(**curl_kw)
         except TypeError:
