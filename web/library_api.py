@@ -17,6 +17,7 @@ from core.parser import create_http_session
 from core.reader import find_local_epub, load_epub_chapters
 from core.reading import reading_marks
 from core.security import fetch_cover_bytes
+from core.utils import run_with_deadline
 from web import books
 from web.context import ServerContext
 from web.tasks import Busy
@@ -26,6 +27,11 @@ MAX_SELECTION = 500
 # blurb (or a runaway translation) and would stretch the shelf.
 _ORIGINAL_TITLE_MAX = 120
 _DESCRIPTION_MAX = 800
+# A client-side bug can hang a cover fetch past its own per-request timeout
+# (see core.library_check.TOC_FETCH_DEADLINE). The server's sync routes share a
+# bounded thread pool, so one stuck host must not hold onto a thread forever —
+# every other book's cover would eventually fail to load too.
+COVER_FETCH_DEADLINE = 90.0
 
 
 class UrlsIn(BaseModel):
@@ -258,8 +264,10 @@ def build_router(ctx: ServerContext) -> APIRouter:
             data = None
         if not data and entry.cover_url:
             try:
-                data = fetch_and_cache_cover(session.cache, entry.cover_url, entry.source_url,
-                                             timeout=15)
+                data = run_with_deadline(
+                    fetch_and_cache_cover, session.cache, entry.cover_url, entry.source_url,
+                    timeout=15, deadline=COVER_FETCH_DEADLINE,
+                )
             except Exception:
                 data = None
         if not data:

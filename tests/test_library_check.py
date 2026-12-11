@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 
 from core.cache import NovelCache
@@ -430,5 +432,79 @@ def test_check_sets_short_timeout_on_parser(tmp_path):
         assert rec.request_timeout == CHECK_TIMEOUT
         assert rec.fetch_retries == CHECK_RETRIES
         assert rec._check_fetch is True
+    finally:
+        cache.close()
+
+
+def test_stuck_host_does_not_block_check_forever(tmp_path):
+    """A parser call that never returns (client-side bug bypassing its own HTTP
+    timeout, e.g. curl_cffi) must not freeze check_library_entry forever — it
+    should give up and report an error instead."""
+
+    never_returns = threading.Event()
+
+    @dataclass
+    class _StuckRec:
+        request_delay: float = 0.0
+
+        def get_chapter_list(self, url):
+            never_returns.wait(5)  # simulate a hung network call
+            raise AssertionError("should have been abandoned first")
+
+    cache = NovelCache(tmp_path / "cache.db")
+    pool = HostSessionPool(lambda _u: _StuckRec())
+    try:
+        start = time.monotonic()
+        st = check_library_entry(
+            _entry("https://stuck.test/a", count=2, last="https://stuck.test/a/c2"),
+            cache,
+            pool,
+            force=True,
+            fetch_deadline=0.05,
+        )
+        elapsed = time.monotonic() - start
+        never_returns.set()  # let the leaked worker thread finish, don't leak it past the test
+        assert elapsed < 5.0
+        assert st["state"] == "error"
+        assert "stuck host" in st["error"].lower() or "timed out" in st["error"].lower()
+    finally:
+        cache.close()
+
+
+def test_stuck_host_does_not_block_other_hosts(tmp_path):
+    """Other hosts' checks must not wait on a host whose fetch is stuck."""
+
+    never_returns = threading.Event()
+
+    @dataclass
+    class _StuckRec:
+        request_delay: float = 0.0
+
+        def get_chapter_list(self, url):
+            never_returns.wait(5)
+            raise AssertionError("should have been abandoned first")
+
+    def get_parser(url):
+        return _StuckRec() if "stuck" in url else _Rec([])
+
+    cache = NovelCache(tmp_path / "cache.db")
+    entries = [
+        _entry("https://stuck.test/a", count=2, last="https://stuck.test/a/c2"),
+        _entry("https://ok.test/a", count=2, last="https://ok.test/a/c2"),
+    ]
+    try:
+        start = time.monotonic()
+        with_updates, total = run_library_check(
+            entries,
+            cache,
+            force=True,
+            get_parser=get_parser,
+            max_workers=2,
+            fetch_deadline=0.05,
+        )
+        elapsed = time.monotonic() - start
+        never_returns.set()
+        assert total == 2
+        assert elapsed < 5.0  # bounded by fetch_deadline, not stuck forever
     finally:
         cache.close()
