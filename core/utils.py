@@ -100,7 +100,9 @@ def release_memory() -> bool:
     return True
 
 
-def run_with_deadline(fn, *args, deadline: float, **kwargs):
+def run_with_deadline(
+    fn, *args, deadline: float, poll_interval: float = 1.0, should_abandon=None, **kwargs
+):
     """Run ``fn`` on a worker thread and give up waiting after ``deadline`` seconds.
 
     A request's own HTTP timeout should end any stuck call, but a client-side bug
@@ -110,6 +112,13 @@ def run_with_deadline(fn, *args, deadline: float, **kwargs):
     is abandoned (daemon), not killed, matching the translator's stall watchdog
     (``core/translator.py``). Named ``deadline`` (not ``timeout``) so it never
     collides with a ``timeout`` keyword meant for ``fn`` itself.
+
+    ``should_abandon``, if given, is polled every ``poll_interval`` seconds (instead
+    of making one blocking ``join(deadline)``); a true return gives up right away
+    rather than waiting out the rest of the deadline — e.g. so a user's Cancel
+    click unsticks a hung fetch in about a second instead of up to ``deadline``.
+    The caller distinguishes "cancelled" from "genuinely timed out" itself (both
+    raise ``TimeoutError`` here; check whatever ``should_abandon`` tested).
     """
     box: dict = {}
 
@@ -121,7 +130,16 @@ def run_with_deadline(fn, *args, deadline: float, **kwargs):
 
     worker = threading.Thread(target=_run, daemon=True)
     worker.start()
-    worker.join(deadline)
+    if should_abandon is None:
+        worker.join(deadline)
+    else:
+        step = max(0.01, min(poll_interval, deadline))
+        waited = 0.0
+        while waited < deadline:
+            worker.join(step)
+            if not worker.is_alive() or should_abandon():
+                break
+            waited += step
     if worker.is_alive():
         raise TimeoutError(f"Timed out after {deadline:.0f}s (stuck host)")
     if "error" in box:

@@ -269,19 +269,38 @@
   var shelfCovers = {};
   function shelfCover(e) {
     var img = shelfCovers[e.url];
-    if (!img || !img.isConnected && img.dataset.failed) {
+    if (!img) {
       img = coverImage(e);
       shelfCovers[e.url] = img;
     }
     return img;
   }
 
+  // A cover can fail because its host is temporarily blocked or unreachable
+  // (same class of bug as core.library_check's stall deadline), not because the
+  // novel has no cover. Since a redraw reuses this <img> rather than recreating
+  // it (see note above), nothing else will ever retry a failed one — so it must
+  // retry itself, with backoff, for as long as it stays on the page.
+  var COVER_RETRY_BASE_MS = 5000;
+  var COVER_RETRY_MAX_MS = 120000;
+
   function coverImage(e) {
     var img = document.createElement('img');
     img.alt = '';
     img.loading = 'lazy';
-    img.src = '/api/library/cover?u=' + encodeURIComponent(e.url);
-    img.onerror = function () { img.dataset.failed = '1'; img.remove(); };
+    var attempt = 0;
+    function load() {
+      img.src = '/api/library/cover?u=' + encodeURIComponent(e.url) + (attempt ? '&retry=' + attempt : '');
+    }
+    img.onload = function () { attempt = 0; delete img.dataset.failed; };
+    img.onerror = function () {
+      img.dataset.failed = '1';
+      if (!img.isConnected) return;
+      attempt++;
+      var delay = Math.min(COVER_RETRY_MAX_MS, COVER_RETRY_BASE_MS * Math.pow(2, attempt - 1));
+      setTimeout(function () { if (img.isConnected) load(); }, delay);
+    };
+    load();
     return img;
   }
 

@@ -39,10 +39,17 @@ from core.epub_builder import StreamingEpubWriter
 from core.library import new_chapters_since
 from core.notify import notify
 from core.parser import fetch_info_and_chapters, get_parser_for_url
-from core.utils import format_count, format_ratio
+from core.utils import format_count, format_ratio, run_with_deadline
 
 EmitFn = Callable[[float, str], None]
 DetailFn = Callable[[Dict[str, Any]], None]
+
+# A client-side bug can hang the info/TOC fetch past its own HTTP timeout
+# (see core.library_check.TOC_FETCH_DEADLINE, core.translator's stall watchdog).
+# Library Update goes through fetch_info_and_chapters, not library_check.py, so it
+# needs the same bound: a stuck host must not freeze the task slot forever, and a
+# user's Cancel click must unstick it quickly rather than wait the full deadline.
+FETCH_ENTRY_DEADLINE = 180.0
 
 
 def live_status(prefix: str, status: str) -> str:
@@ -396,7 +403,20 @@ def _fetch_entry(session, entry, *, require_chapters: bool = False):
     parser = get_parser_for_url(entry.source_url)
     if not parser:
         raise Exception("Unsupported site")
-    info, chapters = fetch_info_and_chapters(parser, entry.source_url)
+    ctrl = session.control
+    try:
+        info, chapters = run_with_deadline(
+            fetch_info_and_chapters, parser, entry.source_url,
+            deadline=FETCH_ENTRY_DEADLINE, should_abandon=lambda: ctrl.cancel_requested,
+        )
+    except TimeoutError as e:
+        # The lock-free abandon above may leave the fetch's worker thread still
+        # running (bad host, client-side timeout bug), but we stop waiting on it
+        # either way: a Cancel click should not sit at "Cancelling…" forever, and
+        # neither should a bad host freeze the task slot for everyone else.
+        if ctrl.cancel_requested:
+            raise DownloadCancelled() from e
+        raise Exception(str(e)) from e
     if require_chapters and not chapters:
         raise Exception("No chapters found")
     try:
