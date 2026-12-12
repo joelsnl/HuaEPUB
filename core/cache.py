@@ -76,6 +76,11 @@ class NovelCache:
         self._db_path = Path(db_path)
         self._max_bytes_override = max_bytes
         self._pending = 0
+        # Held only while a background VACUUM runs (see maybe_evict): every
+        # write method checks is_vacuuming() before touching self._lock, so a
+        # busy task loop (Check, a download) never blocks on self._lock for
+        # however long VACUUM takes on this device's disk.
+        self._vacuum_lock = threading.Lock()
         try:
             self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
@@ -144,9 +149,18 @@ class NovelCache:
         except Exception:
             return None
 
+    def is_vacuuming(self) -> bool:
+        """True while a background VACUUM (see maybe_evict) is compacting the
+        database. Every write method checks this first and skips the write
+        rather than blocking on self._lock for the vacuum's duration: on a
+        device with slow disk I/O, VACUUM on a large cache.db can take
+        minutes, and a task loop (Check, a download) must stay responsive to
+        Cancel for that whole time, not stall inside a cache write."""
+        return self._vacuum_lock.locked()
+
     def put_chapter(self, book_key: str, url: str, title: str, content: str):
         """Store successfully downloaded chapter HTML."""
-        if not self._conn or not url or not content:
+        if not self._conn or not url or not content or self.is_vacuuming():
             return
         try:
             with self._lock:
@@ -447,7 +461,7 @@ class NovelCache:
 
     def put_translation(self, source: str, translated: str, backend: str, commit: bool = True):
         """Store a successful translation. Pass commit=False to batch, then flush()."""
-        if not self._conn or not source or not translated:
+        if not self._conn or not source or not translated or self.is_vacuuming():
             return
         try:
             key = self._translation_key(source, backend)
@@ -468,7 +482,7 @@ class NovelCache:
 
     def flush(self):
         """Commit batched translation writes."""
-        if not self._conn:
+        if not self._conn or self.is_vacuuming():
             return
         try:
             with self._lock:
@@ -592,7 +606,7 @@ class NovelCache:
     ):
         """Store cover image bytes locally."""
         key = self.cover_key(cover_url, source_url)
-        if not self._conn or not key or not data:
+        if not self._conn or not key or not data or self.is_vacuuming():
             return
         try:
             with self._lock:
@@ -678,7 +692,7 @@ class NovelCache:
         """
         Store a TOC snapshot. Accepts Chapter-like objects or {url, title} dicts.
         """
-        if not self._conn or not source_url or not chapters:
+        if not self._conn or not source_url or not chapters or self.is_vacuuming():
             return
         try:
             payload = []
@@ -880,21 +894,35 @@ class NovelCache:
                         break
                 if removed:
                     self._conn.commit()
-                    # Freed pages only leave the file on VACUUM; the WAL does not shrink until
-                    # it is checkpointed.
-                    self._conn.execute("VACUUM")
-                    self._conn.commit()
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             if removed:
-                now_mb = self.file_size_bytes() / (1024 * 1024)
                 cap_mb = cap / (1024 * 1024)
-                print(
-                    f"Cache was over {cap_mb:.0f} MB; removed {removed} oldest "
-                    f"entries. Now {now_mb:.1f} MB."
-                )
+                print(f"Cache was over {cap_mb:.0f} MB; removed {removed} oldest entries.")
+                # Freed pages only leave the file on VACUUM, and the WAL only shrinks on
+                # checkpoint; both can take minutes on a slow disk with a large cache.db
+                # (observed: 10+ minutes on a Raspberry Pi's SD card). Deferred to a
+                # background thread, guarded by self._vacuum_lock, so the caller (a Check
+                # or download loop that must stay responsive to Cancel) never blocks on
+                # it: every write method checks is_vacuuming() first and skips its write
+                # rather than waiting on self._lock for however long this takes.
+                if self._vacuum_lock.acquire(blocking=False):
+                    threading.Thread(target=self._vacuum_in_background, daemon=True).start()
         except Exception as e:
             print(f"Warning: cache eviction failed: {e}")
         return removed
+
+    def _vacuum_in_background(self) -> None:
+        try:
+            with self._lock:
+                if self._conn is not None:
+                    self._conn.execute("VACUUM")
+                    self._conn.commit()
+                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            now_mb = self.file_size_bytes() / (1024 * 1024)
+            print(f"Cache vacuum finished. Now {now_mb:.1f} MB.")
+        except Exception as e:
+            print(f"Warning: cache vacuum failed: {e}")
+        finally:
+            self._vacuum_lock.release()
 
     def clear_chapter_data(self):
         """Drop chapter HTML, covers, and TOC snapshots. Keep translations."""
