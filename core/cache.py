@@ -127,6 +127,24 @@ class NovelCache:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chapters_book ON chapters(book_key)"
             )
+            # maybe_evict's eviction loop re-runs "ORDER BY <col> ASC LIMIT 1" once per
+            # row removed; without an index that is a full table scan every time, which
+            # on a large chapters table (full chapter HTML) on slow disk made eviction
+            # itself the slow part, not just the VACUUM after it.
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chapters_fetched_at ON chapters(fetched_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_covers_fetched_at ON covers(fetched_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_chapter_lists_fetched_at "
+                "ON chapter_lists(fetched_at)"
+            )
+            self._conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_translations_created_at "
+                "ON translations(created_at)"
+            )
             self._conn.commit()
         except Exception as e:
             print(f"Warning: chapter/translation cache unavailable: {e}")
