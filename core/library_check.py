@@ -397,7 +397,16 @@ def run_library_check(
     )
 
     def run_group(group: List[LibraryEntry]) -> List[dict]:
-        return [check_one(entry)[1] for entry in group]
+        results = []
+        for entry in group:
+            # should_abandon only bounds a single stuck fetch (see
+            # check_library_entry); without this check here, Cancel would
+            # unstick whichever book was hung and then just keep walking
+            # through the rest of a 167-novel library regardless.
+            if should_abandon is not None and should_abandon():
+                break
+            results.append(check_one(entry)[1])
+        return results
 
     if workers == 1:
         results = []

@@ -557,6 +557,33 @@ def test_cancel_during_a_stuck_check_ends_quickly_as_an_error(tmp_path):
         cache.close()
 
 
+def test_cancel_stops_the_whole_batch_not_just_the_stuck_book(tmp_path):
+    """A real bug caught live on the Pi: should_abandon only bounded the one
+    stuck fetch inside check_library_entry — Cancel unstuck that book, then
+    run_library_check's own loop over the other 166 entries just kept going
+    regardless, so the UI sat at "Cancelling..." for the rest of the batch."""
+    cache = NovelCache(tmp_path / "cache.db")
+    rec = _Rec([])
+    cancelled = threading.Event()
+    cancelled.set()  # already cancelled before the batch starts
+    seen = []
+    entries = [
+        _entry("https://a.test/a", count=2, last="https://a.test/a/c2"),
+        _entry("https://a.test/b", count=2, last="https://a.test/b/c2"),
+        _entry("https://a.test/c", count=2, last="https://a.test/c/c2"),
+    ]
+    try:
+        with_updates, total = run_library_check(
+            entries, cache, force=True, get_parser=lambda _u: rec,
+            on_entry=lambda u, st: seen.append(u), max_workers=1,
+            should_abandon=cancelled.is_set, run_isolated=run_with_deadline,
+        )
+        assert total == 3  # reports the library size, not how many were checked
+        assert seen == []  # none checked: cancelled before the first one started
+    finally:
+        cache.close()
+
+
 class TestCheckEntryWorker:
     """_check_entry_worker runs inside the spawned child; exercised directly
     here (not via a real subprocess) so these tests stay fast and offline."""
