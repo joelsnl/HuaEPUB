@@ -6,7 +6,10 @@ import threading
 import time
 from dataclasses import dataclass
 
+import pytest
+
 from core.cache import NovelCache
+from core.download_runner import DownloadCancelled
 from core.library import LibraryEntry
 from core.library_check import (
     TOC_FRESH_SECONDS,
@@ -579,6 +582,36 @@ def test_cancel_stops_the_whole_batch_not_just_the_stuck_book(tmp_path):
         )
         assert total == 3  # reports the library size, not how many were checked
         assert seen == []  # none checked: cancelled before the first one started
+    finally:
+        cache.close()
+
+
+def test_cancel_mid_batch_raises_download_cancelled_not_a_timeout(tmp_path):
+    """A real bug caught live on the Pi: a Cancel that genuinely worked (the
+    batch stopped within seconds) still surfaced as "error: Timed out after
+    90s (stuck host)" in the UI, because run_isolated_stream raises the same
+    TimeoutError for should_abandon as for a real deadline (by design: see
+    its docstring and core.utils.run_with_deadline's). run_library_check
+    must tell them apart the same way core.tasks does for single-book
+    Update, and raise DownloadCancelled so the task ends as cancelled, not
+    errored. run_isolated stands in for run_isolated_stream here (which
+    really does raise this way — covered directly in test_utils.py); the
+    behavior under test is run_library_check's own translation of it."""
+    cache = NovelCache(tmp_path / "cache.db")
+    cancelled = threading.Event()  # not set yet: must pass run_group's own pre-check first
+
+    def fake_run_isolated(jobs, get_parser, handle, *, deadline, should_abandon, sleep, clock):
+        cancelled.set()  # the batch "noticed" Cancel and is unwinding
+        raise TimeoutError("Timed out after 1s (stuck host)")
+
+    try:
+        with pytest.raises(DownloadCancelled):
+            run_library_check(
+                [_entry("https://stuck.test/a", count=2, last="https://stuck.test/a/c2")],
+                cache, force=True, get_parser=lambda _u: _Rec([]),
+                max_workers=1, should_abandon=cancelled.is_set,
+                run_isolated=fake_run_isolated,
+            )
     finally:
         cache.close()
 

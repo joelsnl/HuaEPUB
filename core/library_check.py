@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 from core.library import LibraryEntry, new_chapters_since
 from core.parser import Chapter, get_parser_for_url
+from core.download_runner import DownloadCancelled
 from core.utils import run_isolated_stream, run_with_deadline
 
 # Skip a network TOC fetch when we just checked this novel (seconds, not hours).
@@ -567,11 +568,22 @@ def run_library_check(
                 on_entry(url, st)
             results.append(st)
 
-        prefetch_host_group(
-            needs_fetch, get_parser, fetch_deadline=fetch_deadline,
-            should_abandon=should_abandon, run_isolated=run_isolated,
-            on_result=handle_result, sleep=sleep, clock=clock,
-        )
+        try:
+            prefetch_host_group(
+                needs_fetch, get_parser, fetch_deadline=fetch_deadline,
+                should_abandon=should_abandon, run_isolated=run_isolated,
+                on_result=handle_result, sleep=sleep, clock=clock,
+            )
+        except TimeoutError as e:
+            # run_isolated_stream raises TimeoutError whether the batch was
+            # abandoned (should_abandon fired) or genuinely timed out; tell
+            # them apart the same way core.tasks does for single-book Update,
+            # so Cancel ends the task as "cancelled", not "error: Timed out
+            # after 90s" (confirmed live: that message was confusing after a
+            # successful, prompt Cancel).
+            if should_abandon is not None and should_abandon():
+                raise DownloadCancelled() from e
+            raise
         return results
 
     if workers == 1:
