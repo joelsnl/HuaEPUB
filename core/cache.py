@@ -21,6 +21,7 @@ All methods are thread-safe (single connection guarded by a lock) and
 never raise - a broken cache degrades to "no cache", not a crash.
 """
 
+import contextlib
 import hashlib
 import json
 import re
@@ -182,19 +183,45 @@ class NovelCache:
 
     def is_vacuuming(self) -> bool:
         """True while a background VACUUM (see maybe_evict) is compacting the
-        database. Every write method checks this first and skips the write
-        rather than blocking on self._lock for the vacuum's duration: on a
-        device with slow disk I/O, VACUUM on a large cache.db can take
-        minutes, and a task loop (Check, a download) must stay responsive to
-        Cancel for that whole time, not stall inside a cache write."""
+        database. Checked up front by every write method, before doing any
+        work (building the payload, json.dumps, ...) that a skipped write
+        would waste. The actual guard against blocking on self._lock for the
+        vacuum's duration is try_lock() below, which a check-then-acquire
+        here could still race: this one is just a cheap early-out."""
         return self._vacuum_lock.locked()
+
+    @contextlib.contextmanager
+    def _try_lock(self):
+        """Context manager that holds self._lock, or skips the body.
+
+        Unlike ``with self._lock:``, never blocks: if the lock is busy right
+        now, acquiring it fails and the body does not run. Every write
+        method uses this instead of a blocking acquire, specifically so a
+        write never waits out a background VACUUM's hold on self._lock,
+        however long that takes (device-dependent; minutes on slow disk).
+        is_vacuuming() alone cannot guarantee this: it can be checked True
+        between that check and the write's own lock attempt, re-opening the
+        same stall this exists to prevent. A write skipped this way is lost,
+        not queued — acceptable for cache data that can be recomputed or
+        refetched, which is the whole cache's contract already (see
+        is_vacuuming's docstring and every write method's module-level use
+        of it)."""
+        if self._lock.acquire(blocking=False):
+            try:
+                yield True
+            finally:
+                self._lock.release()
+        else:
+            yield False
 
     def put_chapter(self, book_key: str, url: str, title: str, content: str):
         """Store successfully downloaded chapter HTML."""
         if not self._conn or not url or not content or self.is_vacuuming():
             return
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return
                 self._conn.execute(
                     "INSERT OR REPLACE INTO chapters (url, book_key, title, content, fetched_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -496,7 +523,9 @@ class NovelCache:
             return
         try:
             key = self._translation_key(source, backend)
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return
                 self._conn.execute(
                     "INSERT OR REPLACE INTO translations (key, backend, source, translated, created_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -516,7 +545,9 @@ class NovelCache:
         if not self._conn or self.is_vacuuming():
             return
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return
                 if self._pending:
                     self._conn.commit()
                     self._pending = 0
@@ -640,7 +671,9 @@ class NovelCache:
         if not self._conn or not key or not data or self.is_vacuuming():
             return
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return
                 self._conn.execute(
                     "INSERT OR REPLACE INTO covers (key, url, data, content_type, fetched_at) "
                     "VALUES (?, ?, ?, ?, ?)",
@@ -739,7 +772,9 @@ class NovelCache:
             if not payload:
                 return
             stored_at = time.time() if fetched_at is None else float(fetched_at)
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return
                 self._conn.execute(
                     "INSERT OR REPLACE INTO chapter_lists (source_url, payload, fetched_at) "
                     "VALUES (?, ?, ?)",

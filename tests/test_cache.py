@@ -248,6 +248,25 @@ class TestCacheEviction:
         assert not cache.is_vacuuming()
         cache.close()
 
+    def test_write_does_not_block_on_a_lock_grabbed_after_is_vacuuming_check(self, cache):
+        """A real bug caught live on the Pi, after the fix above: is_vacuuming()
+        can return False and then the background vacuum thread grabs
+        self._lock before this call reaches its own `with self._lock:` for
+        the actual write — a check-then-act race, since the two are not one
+        atomic step. A write must never block on self._lock for any reason
+        (vacuum or otherwise): it must attempt the lock without waiting, and
+        skip the write if it is held, which this test confirms directly
+        (without needing to reproduce the exact vacuum race) by holding
+        self._lock itself and checking put_chapter returns promptly anyway."""
+        cache._lock.acquire()
+        try:
+            t0 = time.monotonic()
+            cache.put_chapter("b", "https://x/held", "t", "c")
+            assert time.monotonic() - t0 < 1.0
+        finally:
+            cache._lock.release()
+        assert cache.get_chapter("https://x/held") is None
+
     def test_batch_put_translation_visible_after_flush(self, cache):
         cache.put_translation("你好", "Hello", "google", commit=False)
         assert cache.get_translation("你好", "google") == "Hello"
