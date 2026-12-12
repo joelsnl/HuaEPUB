@@ -298,8 +298,11 @@ def build_router(ctx: ServerContext) -> APIRouter:
                     ctx.check_status[url] = dict(st)
                 tctx.task.update()
 
-            with_updates, n = run_library_check(entries, session.cache, force=True,
-                                                on_progress=on_progress, on_entry=on_entry)
+            with_updates, n = run_library_check(
+                entries, session.cache, force=True,
+                on_progress=on_progress, on_entry=on_entry,
+                should_abandon=lambda: session.control.cancel_requested,
+            )
             msg = (f"{with_updates}/{n} have new chapters" if with_updates
                    else f"{n} novel{'s' if n != 1 else ''} up to date")
             try:
