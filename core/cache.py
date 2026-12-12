@@ -127,23 +127,36 @@ class NovelCache:
             self._conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_chapters_book ON chapters(book_key)"
             )
-            # maybe_evict's eviction loop re-runs "ORDER BY <col> ASC LIMIT 1" once per
-            # row removed; without an index that is a full table scan every time, which
-            # on a large chapters table (full chapter HTML) on slow disk made eviction
-            # itself the slow part, not just the VACUUM after it.
+            # maybe_evict's eviction loop re-runs "ORDER BY COALESCE(<col>, 0) ASC LIMIT 1"
+            # once per row removed; without a matching index that is a full table scan
+            # every time (confirmed with EXPLAIN QUERY PLAN: a plain index on the column
+            # is not enough, SQLite only uses an index whose expression matches the
+            # ORDER BY exactly), which on a large table on slow disk made eviction itself
+            # the slow part, not just the VACUUM after it.
+            # A previous version of this code created a plain-column index under these
+            # names, which this query shape never uses (see below); drop it once so it
+            # stops costing writes for nothing. A fresh or already-migrated database
+            # never has it, so this is a cheap no-op in the common case.
+            for stale in (
+                "idx_chapters_fetched_at", "idx_covers_fetched_at",
+                "idx_chapter_lists_fetched_at", "idx_translations_created_at",
+            ):
+                self._conn.execute(f"DROP INDEX IF EXISTS {stale}")
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chapters_fetched_at ON chapters(fetched_at)"
+                "CREATE INDEX IF NOT EXISTS idx_chapters_fetched_coalesce "
+                "ON chapters(COALESCE(fetched_at, 0))"
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_covers_fetched_at ON covers(fetched_at)"
+                "CREATE INDEX IF NOT EXISTS idx_covers_fetched_coalesce "
+                "ON covers(COALESCE(fetched_at, 0))"
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_chapter_lists_fetched_at "
-                "ON chapter_lists(fetched_at)"
+                "CREATE INDEX IF NOT EXISTS idx_chapter_lists_fetched_coalesce "
+                "ON chapter_lists(COALESCE(fetched_at, 0))"
             )
             self._conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_translations_created_at "
-                "ON translations(created_at)"
+                "CREATE INDEX IF NOT EXISTS idx_translations_created_coalesce "
+                "ON translations(COALESCE(created_at, 0))"
             )
             self._conn.commit()
         except Exception as e:
