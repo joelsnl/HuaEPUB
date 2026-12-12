@@ -1,5 +1,8 @@
 """Tests for core.cache.NovelCache (uses a temp database)."""
 
+import threading
+import time
+
 import pytest
 
 from core.cache import NovelCache
@@ -197,6 +200,72 @@ class TestCacheEviction:
         assert cache.get_chapter("https://x/0") is None
         assert cache.get_chapter("https://x/7") == blob
         cache.close()
+
+    def test_eviction_defers_vacuum_to_a_background_thread(self, tmp_path):
+        """Caught live on a Raspberry Pi: VACUUM on a large cache.db near the
+        cap can take minutes on slow disk, and it used to run inline inside
+        maybe_evict(), on whatever thread (a Check or download loop) called
+        it — freezing that loop, and anything waiting on it to notice
+        Cancel, for the whole time. maybe_evict() must return once eviction
+        itself (fast) is done, without waiting for VACUUM."""
+        path = tmp_path / "cache.db"
+        cache = NovelCache(path, max_bytes=0)
+        blob = "x" * 50_000
+        for i in range(8):
+            cache.put_chapter("b", f"https://x/{i}", f"t{i}", blob)
+        cache._max_bytes_override = 250_000
+
+        started = threading.Event()
+        release = threading.Event()
+        real_vacuum_in_background = cache._vacuum_in_background
+
+        def slow_vacuum_in_background():
+            started.set()
+            release.wait(5)
+            real_vacuum_in_background()
+
+        cache._vacuum_in_background = slow_vacuum_in_background
+
+        t0 = time.monotonic()
+        removed = cache.maybe_evict()
+        elapsed = time.monotonic() - t0
+        assert removed >= 1
+        assert elapsed < 2.0  # didn't wait for VACUUM, which is still blocked
+        assert started.wait(5)  # the background thread did start it
+        assert cache.is_vacuuming()
+
+        # A write made while vacuuming is skipped, not blocked on self._lock.
+        t0 = time.monotonic()
+        cache.put_chapter("b", "https://x/new", "new", blob)
+        assert time.monotonic() - t0 < 2.0
+        assert cache.get_chapter("https://x/new") is None
+
+        release.set()
+        for _ in range(50):
+            if not cache.is_vacuuming():
+                break
+            time.sleep(0.1)
+        assert not cache.is_vacuuming()
+        cache.close()
+
+    def test_write_does_not_block_on_a_lock_grabbed_after_is_vacuuming_check(self, cache):
+        """A real bug caught live on the Pi, after the fix above: is_vacuuming()
+        can return False and then the background vacuum thread grabs
+        self._lock before this call reaches its own `with self._lock:` for
+        the actual write — a check-then-act race, since the two are not one
+        atomic step. A write must never block on self._lock for any reason
+        (vacuum or otherwise): it must attempt the lock without waiting, and
+        skip the write if it is held, which this test confirms directly
+        (without needing to reproduce the exact vacuum race) by holding
+        self._lock itself and checking put_chapter returns promptly anyway."""
+        cache._lock.acquire()
+        try:
+            t0 = time.monotonic()
+            cache.put_chapter("b", "https://x/held", "t", "c")
+            assert time.monotonic() - t0 < 1.0
+        finally:
+            cache._lock.release()
+        assert cache.get_chapter("https://x/held") is None
 
     def test_batch_put_translation_visible_after_flush(self, cache):
         cache.put_translation("你好", "Hello", "google", commit=False)

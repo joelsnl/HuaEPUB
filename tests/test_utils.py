@@ -9,7 +9,7 @@ import pytest
 from core.utils import (
     format_bytes, format_count, format_eta, format_ratio, plural,
     safe_filename, extract_urls, looks_like_url, run_with_deadline,
-    run_isolated_with_deadline, sanitize_runtime_env,
+    run_isolated_with_deadline, run_isolated_stream, sanitize_runtime_env,
 )
 
 
@@ -29,6 +29,34 @@ def _error_worker(message, conn):
 def _stuck_worker(conn):
     time.sleep(10)  # simulate a hung/GIL-wedged call that never responds in time
     conn.send(("ok", "should have been abandoned first"))
+    conn.close()
+
+
+def _stream_worker(items, conn):
+    for item in items:
+        conn.send(("item", item))
+    conn.send(("done",))
+    conn.close()
+
+
+def _stream_fatal_worker(message, conn):
+    conn.send(("item", "one"))
+    conn.send(("fatal", message))
+    conn.close()
+
+
+def _stream_many_fast_worker(count, conn):
+    for i in range(count):
+        time.sleep(0.05)  # faster than the test's poll_interval
+        conn.send(("item", i))
+    conn.send(("done",))
+    conn.close()
+
+
+def _stream_stuck_after_one_worker(conn):
+    conn.send(("item", "one"))
+    time.sleep(10)  # stuck between items, same risk the idle gap guards against
+    conn.send(("item", "should have been abandoned first"))
     conn.close()
 
 
@@ -106,6 +134,94 @@ class TestRunIsolatedWithDeadline:
         elapsed = time.monotonic() - start
         canceller.join(5)
         assert elapsed < 5.0  # ended on "cancel", nowhere near the 30s deadline
+
+
+class TestRunIsolatedStream:
+    """One process for a whole batch of items (not one per item), streaming
+    results as they complete (see core.library_check.prefetch_host_group)."""
+
+    def test_delivers_every_message_in_order(self):
+        received = []
+        run_isolated_stream(
+            _stream_worker, (["a", "b", "c"],), on_message=received.append, deadline=10.0,
+        )
+        assert received == [("item", "a"), ("item", "b"), ("item", "c")]
+
+    def test_reraises_the_worker_s_fatal_error(self):
+        received = []
+        with pytest.raises(Exception, match="bad site"):
+            run_isolated_stream(
+                _stream_fatal_worker, ("bad site",), on_message=received.append, deadline=10.0,
+            )
+        assert received == [("item", "one")]  # delivered before the fatal error
+
+    def test_kills_a_worker_that_goes_quiet_between_items(self):
+        received = []
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_isolated_stream(
+                _stream_stuck_after_one_worker, (), on_message=received.append,
+                deadline=1.0, poll_interval=0.1,
+            )
+        elapsed = time.monotonic() - start
+        # Bounded by the idle gap, not the worker's own 10s sleep: proves the
+        # child process actually gets killed, not just abandoned like a thread.
+        assert elapsed < 8.0
+        # The first item may or may not have arrived before the deadline,
+        # depending on how long this machine takes to spawn the process; what
+        # matters is that it was killed instead of waiting out the 10s sleep.
+        assert received in ([], [("item", "one")])
+
+    def test_cancel_ends_it_quickly_regardless_of_the_deadline(self):
+        cancelled = threading.Event()
+
+        def cancel_soon():
+            time.sleep(0.2)
+            cancelled.set()
+
+        canceller = threading.Thread(target=cancel_soon, daemon=True)
+        canceller.start()
+
+        received = []
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_isolated_stream(
+                _stream_stuck_after_one_worker, (), on_message=received.append,
+                deadline=30.0, poll_interval=0.1, should_abandon=cancelled.is_set,
+            )
+        elapsed = time.monotonic() - start
+        canceller.join(5)
+        assert elapsed < 5.0  # ended on "cancel", nowhere near the 30s deadline
+
+    def test_cancel_is_not_starved_by_a_steady_stream_of_messages(self):
+        """A real bug caught live on the Pi: should_abandon was only checked
+        when a poll() timed out with no message waiting. A child that keeps
+        producing results faster than poll_interval (a batch going fine, not
+        a stuck one) always took the "got a message" branch instead, so
+        Cancel was silently ignored for as long as the batch kept moving."""
+        cancelled = threading.Event()
+
+        def cancel_soon():
+            time.sleep(0.2)
+            cancelled.set()
+
+        canceller = threading.Thread(target=cancel_soon, daemon=True)
+        canceller.start()
+
+        received = []
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_isolated_stream(
+                _stream_many_fast_worker, (1000,), on_message=received.append,
+                deadline=30.0, poll_interval=0.1, should_abandon=cancelled.is_set,
+            )
+        elapsed = time.monotonic() - start
+        canceller.join(5)
+        # 1000 items at 0.05s apart would take ~50s if Cancel were ignored;
+        # ending well before that proves should_abandon was actually checked
+        # while messages kept arriving, not just when they stopped.
+        assert elapsed < 10.0
+        assert len(received) < 1000
 
 
 class TestFormatEta:

@@ -8,7 +8,7 @@ import os
 import re
 import sys
 import threading
-from typing import List, Set
+from typing import List, Optional, Set
 from urllib.parse import urlparse
 
 # http(s) URLs, allowing common novel-site punctuation in paths
@@ -208,6 +208,85 @@ def run_isolated_with_deadline(
     if status == "error":
         raise Exception(payload)
     return payload
+
+
+def run_isolated_stream(
+    target, args=(), *, on_message, deadline: float, poll_interval: float = 1.0,
+    should_abandon=None,
+):
+    """Like ``run_isolated_with_deadline``, but ``target`` streams any number of
+    progress messages before a final ``("done",)`` or ``("fatal", message)``,
+    instead of sending exactly one result.
+
+    Spawning once per unit of work (see ``core.library_check.prefetch_host_group``,
+    which runs a whole host group's worth of TOC checks here instead of once per
+    book) keeps real process-level killability without spawning a fresh process
+    per item: on a memory-constrained device, spawning itself can be the slow,
+    even hanging, part under pressure, and a process spawned per item multiplies
+    that risk by however many items there are.
+
+    ``deadline`` bounds the gap between messages (it resets every time a message
+    arrives), not the batch's total run time — a long batch making steady
+    progress is fine; one that goes quiet for ``deadline`` seconds is killed.
+    ``on_message`` is called with every message except the final ``done``/``fatal``
+    marker, in the order received; it must not raise.
+    """
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=target, args=(*args, child_conn), daemon=True)
+    proc.start()
+    child_conn.close()
+
+    step = max(0.05, min(poll_interval, deadline))
+    waited = 0.0
+    done = False
+    error: Optional[str] = None
+    try:
+        while waited < deadline:
+            # Checked before every poll, not only when one times out: a
+            # child streaming results faster than ``step`` could otherwise
+            # keep taking the "got a message" branch below for stretches
+            # long enough to delay Cancel noticeably (observed live: this
+            # mattered once a batch's per-book timing happened to land close
+            # to poll_interval, so a poll() timeout — and so this check —
+            # came up only rarely).
+            if should_abandon is not None and should_abandon():
+                break
+            if parent_conn.poll(step):
+                try:
+                    msg = parent_conn.recv()
+                except (EOFError, OSError):
+                    error = "Worker process ended without finishing"
+                    break
+                kind = msg[0]
+                if kind == "done":
+                    done = True
+                    break
+                if kind == "fatal":
+                    error = msg[1] if len(msg) > 1 else "Worker process failed"
+                    break
+                on_message(msg)
+                waited = 0.0  # still making progress: the gap resets
+                continue
+            waited += step
+    finally:
+        parent_conn.close()
+
+    if done:
+        proc.join(5)
+        if proc.is_alive():
+            proc.terminate()
+        return
+    proc.terminate()
+    proc.join(5)
+    if proc.is_alive():
+        proc.kill()
+        proc.join(5)
+    if error is not None:
+        raise Exception(error)
+    raise TimeoutError(f"Timed out after {deadline:.0f}s (stuck host)")
 
 
 _reported: Set[str] = set()
