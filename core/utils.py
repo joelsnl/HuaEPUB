@@ -245,6 +245,15 @@ def run_isolated_stream(
     error: Optional[str] = None
     try:
         while waited < deadline:
+            # Checked before every poll, not only when one times out: a
+            # child streaming results faster than ``step`` could otherwise
+            # keep taking the "got a message" branch below for stretches
+            # long enough to delay Cancel noticeably (observed live: this
+            # mattered once a batch's per-book timing happened to land close
+            # to poll_interval, so a poll() timeout — and so this check —
+            # came up only rarely).
+            if should_abandon is not None and should_abandon():
+                break
             if parent_conn.poll(step):
                 try:
                     msg = parent_conn.recv()
@@ -261,8 +270,6 @@ def run_isolated_stream(
                 on_message(msg)
                 waited = 0.0  # still making progress: the gap resets
                 continue
-            if should_abandon is not None and should_abandon():
-                break
             waited += step
     finally:
         parent_conn.close()
