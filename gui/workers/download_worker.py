@@ -159,6 +159,7 @@ class LibraryCheckWorker(QObject):
             force=self.force,
             on_progress=on_progress,
             on_entry=on_entry,
+            should_abandon=lambda: self.session.control.cancel_requested,
         )
         self.finished.emit(with_updates, total)
 
