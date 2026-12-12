@@ -147,6 +147,69 @@ def run_with_deadline(
     return box.get("result")
 
 
+def run_isolated_with_deadline(
+    target, args=(), *, deadline: float, poll_interval: float = 1.0, should_abandon=None,
+):
+    """Like ``run_with_deadline``, but in a separate OS process, not a worker thread.
+
+    ``run_with_deadline``'s "abandoned daemon thread" still runs inside this same
+    process: if the stuck call is wedged in C code that never releases the GIL
+    (observed in practice with curl_cffi against a host that stalls instead of
+    erroring — see core.tasks._fetch_entry), no other Python thread in this process
+    can make progress either, this function's own polling loop included — a stuck
+    fetch can keep "cancel" and even a clean process shutdown from ever completing.
+    A separate process shares no GIL with this one: whatever it is doing, this
+    process can always kill it outright.
+
+    ``target`` must be a top-level, picklable callable (a module-level function, not
+    a closure, lambda or bound method) — the child re-imports it by qualified name.
+    It is called as ``target(*args, conn)`` and must send exactly one
+    ``("ok", result)`` or ``("error", message)`` over ``conn`` before returning;
+    everything sent must itself be picklable (plain strings, dataclasses of basic
+    fields) — never a live session, socket or file object.
+    """
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    parent_conn, child_conn = ctx.Pipe(duplex=False)
+    proc = ctx.Process(target=target, args=(*args, child_conn), daemon=True)
+    proc.start()
+    child_conn.close()  # only the child writes to it
+
+    step = max(0.05, min(poll_interval, deadline))
+    waited = 0.0
+    got = None
+    try:
+        while waited < deadline:
+            if parent_conn.poll(step):
+                try:
+                    got = parent_conn.recv()
+                except (EOFError, OSError):
+                    got = ("error", "Worker process ended without a result")
+                break
+            if should_abandon is not None and should_abandon():
+                break
+            waited += step
+    finally:
+        parent_conn.close()
+
+    if got is None:
+        proc.terminate()
+        proc.join(5)
+        if proc.is_alive():
+            proc.kill()
+            proc.join(5)
+        raise TimeoutError(f"Timed out after {deadline:.0f}s (stuck host)")
+
+    proc.join(5)
+    if proc.is_alive():
+        proc.terminate()
+    status, payload = got
+    if status == "error":
+        raise Exception(payload)
+    return payload
+
+
 _reported: Set[str] = set()
 _reported_lock = threading.Lock()
 

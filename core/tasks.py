@@ -39,7 +39,7 @@ from core.epub_builder import StreamingEpubWriter
 from core.library import new_chapters_since
 from core.notify import notify
 from core.parser import fetch_info_and_chapters, get_parser_for_url
-from core.utils import format_count, format_ratio, run_with_deadline
+from core.utils import format_count, format_ratio, run_isolated_with_deadline
 
 EmitFn = Callable[[float, str], None]
 DetailFn = Callable[[Dict[str, Any]], None]
@@ -398,6 +398,31 @@ class LibraryUpdateResult:
     path: str = ""
 
 
+def _fetch_entry_worker(url: str, conn) -> None:
+    """Runs in its own process (see core.utils.run_isolated_with_deadline).
+
+    Builds its own fresh parser/session for ``url`` — never the caller's, which
+    would mean pickling a live curl_cffi session across the process boundary —
+    fetches info + the chapter list, and sends back only picklable results. A
+    stuck call in here (a client-side timeout bug, or one wedged in C code that
+    never releases the GIL) can always be killed outright from the parent, unlike
+    an abandoned thread sharing the parent's own process and GIL.
+    """
+    try:
+        import parsers  # noqa: F401 - registers the site parsers in this fresh process
+
+        parser = get_parser_for_url(url)
+        if parser is None:
+            conn.send(("error", "Unsupported site"))
+            return
+        info, chapters = fetch_info_and_chapters(parser, url)
+        conn.send(("ok", (info, chapters)))
+    except BaseException as e:  # the parent re-raises this as a plain Exception
+        conn.send(("error", str(e) or e.__class__.__name__))
+    finally:
+        conn.close()
+
+
 def _fetch_entry(session, entry, *, require_chapters: bool = False):
     """``(parser, info, chapters, new_only)`` for a tracked novel; saves the TOC snapshot."""
     parser = get_parser_for_url(entry.source_url)
@@ -405,15 +430,14 @@ def _fetch_entry(session, entry, *, require_chapters: bool = False):
         raise Exception("Unsupported site")
     ctrl = session.control
     try:
-        info, chapters = run_with_deadline(
-            fetch_info_and_chapters, parser, entry.source_url,
+        info, chapters = run_isolated_with_deadline(
+            _fetch_entry_worker, (entry.source_url,),
             deadline=FETCH_ENTRY_DEADLINE, should_abandon=lambda: ctrl.cancel_requested,
         )
     except TimeoutError as e:
-        # The lock-free abandon above may leave the fetch's worker thread still
-        # running (bad host, client-side timeout bug), but we stop waiting on it
-        # either way: a Cancel click should not sit at "Cancelling…" forever, and
-        # neither should a bad host freeze the task slot for everyone else.
+        # A Cancel click should not sit at "Cancelling…" forever, and neither
+        # should a bad host freeze the task slot for everyone else; the worker
+        # process is already killed by run_isolated_with_deadline either way.
         if ctrl.cancel_requested:
             raise DownloadCancelled() from e
         raise Exception(str(e)) from e

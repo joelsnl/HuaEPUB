@@ -9,8 +9,27 @@ import pytest
 from core.utils import (
     format_bytes, format_count, format_eta, format_ratio, plural,
     safe_filename, extract_urls, looks_like_url, run_with_deadline,
-    sanitize_runtime_env,
+    run_isolated_with_deadline, sanitize_runtime_env,
 )
+
+
+# Module-level: multiprocessing's "spawn" context pickles a target by its
+# module + qualified name, so it must be importable — a closure or a function
+# defined inside a test won't do.
+def _ok_worker(value, conn):
+    conn.send(("ok", value))
+    conn.close()
+
+
+def _error_worker(message, conn):
+    conn.send(("error", message))
+    conn.close()
+
+
+def _stuck_worker(conn):
+    time.sleep(10)  # simulate a hung/GIL-wedged call that never responds in time
+    conn.send(("ok", "should have been abandoned first"))
+    conn.close()
 
 
 class TestRunWithDeadline:
@@ -43,6 +62,50 @@ class TestRunWithDeadline:
             return a + b + c
 
         assert run_with_deadline(add, 1, 2, c=3, deadline=5.0) == 6
+
+
+class TestRunIsolatedWithDeadline:
+    """A separate process, not a worker thread, so a stuck call can be killed
+    outright instead of merely waited out (see core.tasks._fetch_entry)."""
+
+    def test_returns_result_when_fast_enough(self):
+        assert run_isolated_with_deadline(_ok_worker, (42,), deadline=10.0) == 42
+
+    def test_reraises_the_worker_s_own_error(self):
+        with pytest.raises(Exception, match="bad site"):
+            run_isolated_with_deadline(_error_worker, ("bad site",), deadline=10.0)
+
+    def test_kills_a_worker_that_never_responds(self):
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_isolated_with_deadline(_stuck_worker, (), deadline=0.3, poll_interval=0.1)
+        elapsed = time.monotonic() - start
+        # Bounded by the deadline, not by the worker's own 10s sleep: proves the
+        # child process actually gets killed, not just abandoned like a thread.
+        assert elapsed < 5.0
+
+    def test_cancel_ends_it_quickly_regardless_of_the_deadline(self):
+        cancelled = threading.Event()
+
+        def should_abandon():
+            return cancelled.is_set()
+
+        def cancel_soon():
+            time.sleep(0.2)
+            cancelled.set()
+
+        canceller = threading.Thread(target=cancel_soon, daemon=True)
+        canceller.start()
+
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            run_isolated_with_deadline(
+                _stuck_worker, (), deadline=30.0, poll_interval=0.1,
+                should_abandon=should_abandon,
+            )
+        elapsed = time.monotonic() - start
+        canceller.join(5)
+        assert elapsed < 5.0  # ended on "cancel", nowhere near the 30s deadline
 
 
 class TestFormatEta:
