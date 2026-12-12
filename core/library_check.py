@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 
 from core.library import LibraryEntry, new_chapters_since
 from core.parser import Chapter, get_parser_for_url
-from core.utils import run_isolated_with_deadline
+from core.utils import run_with_deadline
 
 # Skip a network TOC fetch when we just checked this novel (seconds, not hours).
 TOC_FRESH_SECONDS = 90.0
@@ -154,35 +154,6 @@ def fetch_toc_chapters(
     return list(chapters)
 
 
-def _check_entry_worker(url: str, until_url: str, until_count: int, conn) -> None:
-    """Runs in its own process (see core.utils.run_isolated_with_deadline).
-
-    Builds its own fresh parser/session for ``url`` — never the pool's, which
-    would mean pickling a live curl_cffi session across the process boundary —
-    fetches the TOC only, and sends back only picklable results. A stuck call
-    in here (a client-side timeout bug, or one wedged in C code that never
-    releases the GIL) can always be killed outright from the parent, unlike an
-    abandoned thread sharing the parent's own process and GIL.
-    """
-    try:
-        import parsers  # noqa: F401 - registers the site parsers in this fresh process
-
-        parser = get_parser_for_url(url)
-        if parser is None:
-            conn.send(("error", "Unsupported site"))
-            return
-        parser.request_timeout = CHECK_TIMEOUT
-        parser.fetch_retries = CHECK_RETRIES
-        parser._check_fetch = True
-        chapters = fetch_toc_chapters(parser, url, until_url=until_url, until_count=until_count)
-        incomplete = bool(getattr(parser, "_toc_incomplete", False))
-        conn.send(("ok", (chapters, incomplete)))
-    except BaseException as e:
-        conn.send(("error", str(e) or e.__class__.__name__))
-    finally:
-        conn.close()
-
-
 class HostSessionPool:
     """One parser (HTTP session) per host; serialize + delay on that host."""
 
@@ -193,7 +164,6 @@ class HostSessionPool:
         sleep: Callable[[float], None] = time.sleep,
         clock: Callable[[], float] = time.monotonic,
         check_mode: bool = True,
-        run_isolated: Optional[Callable[..., Any]] = None,
     ):
         self._get_parser = get_parser
         self._sleep = sleep
@@ -203,11 +173,6 @@ class HostSessionPool:
         self._parsers: Dict[str, Any] = {}
         self._host_locks: Dict[str, threading.Lock] = {}
         self._next_ok: Dict[str, float] = {}
-        # Tests inject the thread-based run_with_deadline here to keep using
-        # this pool's own fake/injected get_parser instead of a fresh real
-        # parser built in a subprocess (see fetch_toc below). None (the
-        # default) means the real, process-isolated path.
-        self._run_isolated = run_isolated
 
     def _configure_parser(self, parser) -> None:
         if not self._check_mode or parser is None:
@@ -256,19 +221,25 @@ class HostSessionPool:
         self, url: str, *, until_url: str, until_count: int, deadline: float,
         should_abandon: Optional[Callable[[], bool]] = None,
     ) -> Tuple[list, bool]:
-        """The TOC fetch itself, bounded by ``deadline``. Returns (chapters, incomplete)."""
-        if self._run_isolated is not None:
-            parser = self.parser_for(url)
-            chapters = self._run_isolated(
-                fetch_toc_chapters, parser, url,
-                until_url=until_url, until_count=until_count,
-                deadline=deadline, should_abandon=should_abandon,
-            )
-            return chapters, bool(getattr(parser, "_toc_incomplete", False))
-        return run_isolated_with_deadline(
-            _check_entry_worker, (url, until_url, until_count),
+        """The TOC fetch itself, bounded by ``deadline``. Returns (chapters, incomplete).
+
+        Thread-based (run_with_deadline), not a subprocess: a whole-library
+        Check can run this once per book, and on this project's reference
+        device (a Raspberry Pi Zero 2 W, 415 MB RAM) spawning a fresh Python
+        process that often turned out to be the slow part, not the fetch
+        itself — under memory pressure a spawn can block in an uninterruptible
+        kernel wait that no deadline or cancel flag can reach, which is worse
+        than the GIL-starvation risk this was meant to guard against. Update's
+        one-spawn-per-click (core.tasks._fetch_entry) does not have this
+        problem and keeps real process isolation.
+        """
+        parser = self.parser_for(url)
+        chapters = run_with_deadline(
+            fetch_toc_chapters, parser, url,
+            until_url=until_url, until_count=until_count,
             deadline=deadline, should_abandon=should_abandon,
         )
+        return chapters, bool(getattr(parser, "_toc_incomplete", False))
 
 
 def check_library_entry(
@@ -338,7 +309,6 @@ def run_library_check(
     max_workers: int = MAX_HOST_WORKERS,
     fetch_deadline: float = TOC_FETCH_DEADLINE,
     should_abandon: Optional[Callable[[], bool]] = None,
-    run_isolated: Optional[Callable[..., Any]] = None,
 ) -> Tuple[int, int]:
     """
     Check every library entry. Returns (novels_with_updates, total).
@@ -347,7 +317,8 @@ def run_library_check(
     share one session and wait ``request_delay`` between network fetches.
     ``should_abandon``, if given, is polled during a stuck fetch so a user's
     Cancel click can end it in about a second instead of waiting the full
-    ``fetch_deadline`` (see core.tasks._fetch_entry for the same pattern).
+    ``fetch_deadline``, and is checked again before each novel so Cancel stops
+    the whole batch, not just whichever one was stuck.
     """
     # Shelved books were put away on purpose: never spend requests on them.
     items = [e for e in (entries or []) if not getattr(e, "shelved_at", 0)]
@@ -355,9 +326,7 @@ def run_library_check(
     if total == 0:
         return 0, 0
 
-    pool = HostSessionPool(
-        get_parser, sleep=sleep, clock=clock, check_mode=True, run_isolated=run_isolated,
-    )
+    pool = HostSessionPool(get_parser, sleep=sleep, clock=clock, check_mode=True)
     progress_lock = threading.Lock()
     started = 0
     t0 = time.perf_counter()

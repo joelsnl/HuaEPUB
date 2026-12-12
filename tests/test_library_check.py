@@ -11,7 +11,6 @@ from core.library import LibraryEntry
 from core.library_check import (
     TOC_FRESH_SECONDS,
     HostSessionPool,
-    _check_entry_worker,
     cached_toc_if_fresh,
     chapters_from_toc_rows,
     check_library_entry,
@@ -21,7 +20,6 @@ from core.library_check import (
     status_for_chapters,
 )
 from core.parser import Chapter
-from core.utils import run_with_deadline
 
 
 @dataclass
@@ -91,7 +89,7 @@ def test_cached_toc_if_fresh(tmp_path):
 def test_check_uses_fresh_toc_without_network(tmp_path):
     cache = NovelCache(tmp_path / "cache.db")
     rec = _Rec([])
-    pool = HostSessionPool(lambda _u: rec, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: rec)
     url = "https://a.test/a"
     cache.put_chapter_list(
         url,
@@ -116,7 +114,7 @@ def test_check_uses_fresh_toc_without_network(tmp_path):
 def test_check_refetches_stale_toc_only(tmp_path):
     cache = NovelCache(tmp_path / "cache.db")
     rec = _Rec([])
-    pool = HostSessionPool(lambda _u: rec, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: rec)
     url = "https://a.test/a"
     cache.put_chapter_list(
         url,
@@ -142,7 +140,7 @@ def test_check_refetches_stale_toc_only(tmp_path):
 def test_force_ignores_fresh_cache(tmp_path):
     cache = NovelCache(tmp_path / "cache.db")
     rec = _Rec([])
-    pool = HostSessionPool(lambda _u: rec, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: rec)
     url = "https://a.test/a"
     cache.put_chapter_list(
         url,
@@ -191,7 +189,6 @@ def test_same_host_reuses_parser_and_honors_delay(tmp_path):
             sleep=sleeps.append,
             clock=lambda: 0.0,
             max_workers=1,
-            run_isolated=run_with_deadline,
         )
         assert len(created) == 1
         assert rec.calls == [("toc", "https://a.test/a"), ("toc", "https://a.test/other")]
@@ -218,7 +215,6 @@ def test_run_library_check_reports_updates(tmp_path):
             on_progress=lambda i, t, n: progress.append((i, t, n)),
             on_entry=lambda u, st: done.append((u, st["state"])),
             max_workers=2,
-            run_isolated=run_with_deadline,
         )
         assert total == 2
         assert with_updates == 1
@@ -242,7 +238,6 @@ def test_run_library_check_skips_shelved_books(tmp_path):
             [_entry("https://a.test/a", count=2, last="https://a.test/a/c2"), shelved],
             cache, force=True, get_parser=lambda _u: rec,
             on_entry=lambda u, st: seen.append(u), max_workers=2,
-            run_isolated=run_with_deadline,
         )
         assert total == 1 and seen == ["https://a.test/a"]
     finally:
@@ -292,7 +287,7 @@ def test_check_paginated_newest_first_stops_at_cursor(tmp_path):
 
     parser.fetch_page = fetch_page
     cache = NovelCache(tmp_path / "cache.db")
-    pool = HostSessionPool(lambda _u: parser, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: parser)
     entry = LibraryEntry(
         source_url="https://demo.test/book",
         title="t",
@@ -351,7 +346,7 @@ def test_check_skips_info_page_when_chapter_list_url(tmp_path):
     parser.fetch_html = fetch_html
     parser.fetch_page = fetch_page
     cache = NovelCache(tmp_path / "cache.db")
-    pool = HostSessionPool(lambda _u: parser, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: parser)
     entry = LibraryEntry(
         source_url="https://demo.test/book/9",
         title="t",
@@ -405,7 +400,7 @@ def test_check_oldest_first_pagination_still_walks(tmp_path):
 
     parser.fetch_page = fetch_page
     cache = NovelCache(tmp_path / "cache.db")
-    pool = HostSessionPool(lambda _u: parser, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: parser)
     entry = LibraryEntry(
         source_url="https://demo.test/book",
         title="t",
@@ -426,7 +421,7 @@ def test_check_sets_short_timeout_on_parser(tmp_path):
 
     cache = NovelCache(tmp_path / "cache.db")
     rec = _Rec([])
-    pool = HostSessionPool(lambda _u: rec, run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: rec)
     try:
         check_library_entry(
             _entry("https://a.test/a", count=2, last="https://a.test/a/c2"),
@@ -457,7 +452,7 @@ def test_stuck_host_does_not_block_check_forever(tmp_path):
             raise AssertionError("should have been abandoned first")
 
     cache = NovelCache(tmp_path / "cache.db")
-    pool = HostSessionPool(lambda _u: _StuckRec(), run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: _StuckRec())
     try:
         start = time.monotonic()
         st = check_library_entry(
@@ -506,7 +501,6 @@ def test_stuck_host_does_not_block_other_hosts(tmp_path):
             get_parser=get_parser,
             max_workers=2,
             fetch_deadline=0.05,
-            run_isolated=run_with_deadline,
         )
         elapsed = time.monotonic() - start
         never_returns.set()
@@ -531,7 +525,7 @@ def test_cancel_during_a_stuck_check_ends_quickly_as_an_error(tmp_path):
             raise AssertionError("should have been abandoned first")
 
     cache = NovelCache(tmp_path / "cache.db")
-    pool = HostSessionPool(lambda _u: _StuckRec(), run_isolated=run_with_deadline)
+    pool = HostSessionPool(lambda _u: _StuckRec())
     cancelled = threading.Event()
 
     def cancel_soon():
@@ -576,49 +570,10 @@ def test_cancel_stops_the_whole_batch_not_just_the_stuck_book(tmp_path):
         with_updates, total = run_library_check(
             entries, cache, force=True, get_parser=lambda _u: rec,
             on_entry=lambda u, st: seen.append(u), max_workers=1,
-            should_abandon=cancelled.is_set, run_isolated=run_with_deadline,
+            should_abandon=cancelled.is_set,
         )
         assert total == 3  # reports the library size, not how many were checked
         assert seen == []  # none checked: cancelled before the first one started
     finally:
         cache.close()
 
-
-class TestCheckEntryWorker:
-    """_check_entry_worker runs inside the spawned child; exercised directly
-    here (not via a real subprocess) so these tests stay fast and offline."""
-
-    def test_sends_ok_with_chapters_and_incomplete_flag(self, monkeypatch):
-        rec = _Rec([])
-        monkeypatch.setattr("core.library_check.get_parser_for_url", lambda _u: rec)
-
-        sent = []
-        conn = type("C", (), {"send": sent.append, "close": lambda self: None})()
-        _check_entry_worker("https://a.test/a", "", 0, conn)
-        assert len(sent) == 1
-        status, (chapters, incomplete) = sent[0]
-        assert status == "ok"
-        assert [c.url for c in chapters] == [
-            "https://a.test/a/c1", "https://a.test/a/c2", "https://a.test/a/c3",
-        ]
-        assert incomplete is False
-
-    def test_sends_error_for_an_unsupported_site(self, monkeypatch):
-        monkeypatch.setattr("core.library_check.get_parser_for_url", lambda _u: None)
-
-        sent = []
-        conn = type("C", (), {"send": sent.append, "close": lambda self: None})()
-        _check_entry_worker("https://nobody-parses-this.test/book", "", 0, conn)
-        assert sent == [("error", "Unsupported site")]
-
-    def test_sets_check_mode_attributes_on_its_own_parser(self, monkeypatch):
-        from core.library_check import CHECK_RETRIES, CHECK_TIMEOUT
-
-        rec = _Rec([])
-        monkeypatch.setattr("core.library_check.get_parser_for_url", lambda _u: rec)
-
-        conn = type("C", (), {"send": lambda self, v: None, "close": lambda self: None})()
-        _check_entry_worker("https://a.test/a", "", 0, conn)
-        assert rec.request_timeout == CHECK_TIMEOUT
-        assert rec.fetch_retries == CHECK_RETRIES
-        assert rec._check_fetch is True
