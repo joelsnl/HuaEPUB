@@ -168,7 +168,10 @@ this PC.
   - Configure the glossary **before** prefetch (`prepare_translation` / `configure_glossary`) so cache
     keys include the pack fingerprint. Harvest/Qwen may change the fingerprint for the final pass
     (a prefetch warmup may miss; that is acceptable).
-  - Offline NMT cache: `~/.huaepub/nmt/` (Hugging Face https only, no invented SHA256; redirects may
+  - Offline NMT cache: `~/.huaepub/nmt/` (Hugging Face https only; every file is pinned to a SHA-256
+    in `_MODEL_FILES` taken from what Hugging Face publishes, never invented: model.bin's LFS oid, and
+    for the small non-LFS files the SHA-256 of the served file whose git blob SHA-1 matched HF's oid. A
+    file already on disk is re-checked before it is trusted. Redirects may
     go to `*.cdn.hf.co`, which is allowed, but do not allow all of `*.hf.co`). Prefetch never downloads
     the ~320 MB model; `ensure_nmt_model` runs on the translate pass, once per process failure. CUDA
     without cuBLAS falls back to CPU, never to Google. Register the CUDA 12 DLL directories with
@@ -185,7 +188,13 @@ this PC.
   `tagger.py`. Downloads go through `validate_polish_download_url` (GitHub and Hugging Face https only)
   and `safe_extract_zip` / `safe_extract_tar`. Verify SHA256 when GitHub publishes a `digest` or
   `HF_GGUF_SHA256` has an official file hash; do not invent SHA256s for unofficial or split GGUFs. This
-  cache stays on this PC. Do not make polish depend on Ollama.
+  cache stays on this PC. Do not make polish depend on Ollama. `download_file` checks the hash on the
+  `.partial` file, before the rename.
+  - RAM floor: `MIN_LOCAL_POLISH_RAM_MB` (3500, "about 4 GB") in `hardware.py`.
+    `start_llama_server` and the browser's Polish install refuse below it (`local_polish_ram_problem`)
+    before downloading anything: the smallest model is a ~2 GB GGUF that llama.cpp maps whole, and a
+    512 MB Pi would fetch 2 GB and then run out of memory. A llama.cpp/vLLM server already running is
+    still used.
 
 ## Data, library and reading
 
@@ -207,6 +216,18 @@ this PC.
   of TEXT (that counts characters, a Chinese one is three bytes). `maybe_evict` runs after every cached
   chapter, so it must stay O(1) when nothing is over: a full-table `SUM(LENGTH())` there cost ~20 s per
   chapter on a Raspberry Pi's SD card. Nothing is cleared on a timer. Help → Cache… is the UI.
+  `PRAGMA synchronous=NORMAL` with WAL (fewer fsyncs on an SD card; a power cut can lose the last
+  commits, never the file).
+  - Locking: one connection behind `self._lock`. A VACUUM (background after an eviction, or Help →
+    Cache… clear) holds `_vacuum_lock` for its whole run, taken **before** `self._lock`. Every method
+    goes through `_lock_unless_vacuuming`: it **waits** for ordinary holders and gives up only while
+    `is_vacuuming()`. Never go back to a plain non-blocking try-lock: it gave up on *any* busy lock, so
+    concurrent translation workers lost ~94% of their writes (400 of 6,400 kept with 32 threads) and
+    cached chapters read as misses. During a VACUUM reads return the miss default and puts are skipped
+    (both recomputable), but deletes and `put_english_chapter_titles` go through `_write_or_defer`:
+    queued and run by `_end_vacuum_locked` before `_vacuum_lock` is released, so a Library Remove
+    never leaves data behind and no put lands between the VACUUM and the delete.
+    `tests/test_cache_vacuum_nonblocking.py` holds both locks and checks every method returns at once.
 - `core/library.py`: history and the tracked library (`library.json`), chapter-diff helpers for updates,
   `remove_and_purge`. `LibraryEntry.shelved_at` (0 = not shelved): shelving keeps the entry and its
   files, but `run_library_check` and `/api/library/check` skip it, `upsert_library` keeps the flag, and
@@ -226,7 +247,16 @@ this PC.
   text, inline markup and two or more `<br>` becomes real paragraphs (real paragraphs, headings, lists
   and a lone `<br>` are left alone). Some chapters are one block of `text<br><br>text`; in the browser's
   column layout that block runs across every page, and on an iPhone the text selection there could
-  not be extended past one word, while chapters with real paragraphs were fine.
+  not be extended past one word, while chapters with real paragraphs were fine. It strips a leading
+  XML declaration first (every EPUB chapter has one, and lxml refuses a `str` that carries one, which
+  used to send EPUB chapters out **unsanitized**), and when markup will not parse it returns escaped
+  text, never the raw markup.
+- Reader memory: `trim_chapter_window` keeps only chapters near the current one, for cache books and
+  local EPUBs alike. The browser reader trims an EPUB right after opening it (the open still reads every
+  chapter once, for the titles) and refills a dropped chapter from the file with
+  `ensure_chapter_html` / `load_epub_chapter_html` (one zip member, path relative to the .opf folder
+  named in `META-INF/container.xml`). `/api/read/open` reports every EPUB chapter as `ready`. The
+  desktop Read tab does not trim.
 - The **Read** tab prefers a local EPUB, else cached chapter HTML (an on-demand site fetch for a missing
   chapter, with the site `request_delay` and no translation or polish, then an N+1 prefetch). With
   Translate on, cache HTML can be live-translated. Reading position is local only.
@@ -353,7 +383,17 @@ Qt or `gui`.
   must already be installed). Headless checks GitHub and restarts into a verified app update (systemd
   source installs exit 1 so `Restart=on-failure` starts the unit again; otherwise the existing helper
   relaunches and keeps `--headless`); the desktop still asks first. `--install-service` writes
-  `~/.config/systemd/user/huaepub.service` only when no HuaEPUB unit is already there.
+  `~/.config/systemd/user/huaepub.service` only when no HuaEPUB unit is already there. The unit sets
+  `MemoryMax=85%` (a share of RAM, so it fits a Pi and a desktop), `OOMPolicy=stop` and
+  `TimeoutStopSec=25`; no `MemoryHigh` (its throttling looks like a frozen app).
+- Auto-resume: `serve_headless` calls `web.books.auto_resume_on_start` after the server is up, because
+  a headless server has nobody to press Resume. It skips a job whose `user_paused` is set (written by
+  `DownloadControl.persist_job` from `is_paused`; a shutdown saves `status="paused"` through
+  `persist_job(status=...)` without setting it). `auto_resume.json` counts automatic starts with no
+  progress (`[finished books, cached chapters of the current book]`); after `AUTO_RESUME_TRIES` (3) it
+  leaves the job for the Resume banner, so a job that hangs or crashes the server cannot restart-loop
+  (the 2026-12-10 hang came back on every restart). `/api/resume` resets the count. Only headless
+  auto-resumes; the desktop (and desktop-serving) keep the banner.
 - Memory: `serve_headless` calls `core.utils.limit_malloc_arenas()` (glibc `M_ARENA_MAX` 2) before any worker thread exists, and `TaskManager._run` calls `release_memory()` (gc + `malloc_trim`) when a job ends. Every translation worker thread otherwise gets its own arena that is never returned: an idle Pi Zero 2 W held ~340 MB (mostly in zram swap, which still costs RAM). Both are no-ops off glibc.
 - Pages and `/static/` are served `Cache-Control: no-cache` so an app update never leaves a phone on
   stale files.

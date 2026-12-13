@@ -121,6 +121,16 @@ python3 app.py --headless
 It prints the address and the access code. Under a service the code is not printed; it's in
 `~/.huaepub/server/secret.json`.
 
+### Picking a download back up after a restart
+
+With no window there's nobody to press **Resume**, so a headless server that starts with an
+unfinished download (after a reboot, a crash, an app update or a power cut) carries on with it by
+itself. A download you **paused** stays paused until you resume it from the browser. If the server
+was restarted three times in a row without the download getting any further (no new chapter cached,
+no book finished), it stops trying and leaves the **Resume** banner for you, so a book that keeps
+crashing the server can't keep it in a restart loop. Pressing **Resume** yourself starts that count
+over.
+
 ### Staying up to date
 
 About 20 seconds after it starts, and then every six hours, a headless server checks GitHub for a
@@ -135,6 +145,12 @@ The browser's Settings can install a systemd **user** service when none is insta
 `noveldownloader.service` is left as it is. Under the service (`Restart=on-failure`) an update makes
 the process exit with a failure status on purpose, and systemd starts it again on the new version, so
 `--headless` stays.
+
+The unit also caps HuaEPUB at 85% of the machine's RAM (`MemoryMax=85%`). If it ever goes past that,
+the kernel stops HuaEPUB alone rather than whatever else is running, and systemd starts it again,
+which then picks the download back up as described above. A unit you installed before this version
+doesn't have the cap; add `MemoryMax=85%` and `OOMPolicy=stop` under `[Service]` yourself, or run
+`systemctl --user edit huaepub.service`.
 
 ## Security
 
