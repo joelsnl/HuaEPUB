@@ -10,8 +10,11 @@ Read tab and the browser reader.
 from __future__ import annotations
 
 import json
+import posixpath
 import re
+import zipfile
 from dataclasses import dataclass, field
+from html import escape
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence
 from urllib.parse import urlsplit
@@ -35,6 +38,8 @@ _SKIP_EPUB_NAME = re.compile(
     re.IGNORECASE,
 )
 _HEADING_RE = re.compile(r"<h[1-3][^>]*>(.*?)</h[1-3]>", re.IGNORECASE | re.DOTALL)
+_XML_DECLARATION = re.compile(r"^\s*<\?xml[^>]*\?>", re.IGNORECASE)
+_OPF_PATH = re.compile(rb"full-path\s*=\s*[\"']([^\"']+)[\"']")
 
 
 @dataclass
@@ -186,15 +191,23 @@ def split_break_runs(root) -> int:
     return changed
 
 
+def _as_plain_text(raw: str) -> str:
+    """Last resort when markup will not parse: the words, escaped, never the raw markup."""
+    text = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", raw)).strip()
+    return f"<p>{escape(text)}</p>" if text else ""
+
+
 def sanitize_reader_html(html: str) -> str:
     """Drop executable markup and in-chapter links so the viewer cannot navigate."""
-    raw = html or ""
+    # Every EPUB chapter starts with an XML declaration, and lxml refuses a str that
+    # carries one; that used to send EPUB chapters out unsanitized.
+    raw = _XML_DECLARATION.sub("", html or "", count=1)
     if not raw.strip():
         return ""
     try:
         root = lxml_html.fromstring(raw)
     except Exception:
-        return raw
+        return _as_plain_text(raw)
     for tag in _DROP_TAGS:
         for el in list(root.iter(tag)):
             parent = el.getparent()
@@ -219,7 +232,7 @@ def sanitize_reader_html(html: str) -> str:
     try:
         return lxml_html.tostring(root, encoding="unicode", method="html")
     except Exception:
-        return raw
+        return _as_plain_text(raw)
 
 
 _CSS_COLOR_RE = re.compile(r"^#[0-9A-Fa-f]{3,8}$")
@@ -388,15 +401,45 @@ def chapters_from_toc(
     return chapters
 
 
-def trim_chapter_window(book: "ReaderBook", index: int, radius: int = 2) -> None:
-    """Drop cached HTML for chapters far from ``index`` so a long reading session
-    stays flat in memory instead of piling up every chapter ever visited.
+def load_epub_chapter_html(path, key: str) -> str:
+    """One chapter's markup straight from the EPUB zip, without parsing the whole book.
 
-    Cache-backed chapters are cheap to re-fetch (``cache.get_chapter``), so this
-    only trims ``KIND_CACHE`` books; a local EPUB already holds all of its
-    chapters' text from the one-time read at open.
+    ``key`` is the chapter's ``file_name`` as ebooklib reports it: relative to the
+    folder of the package (.opf) file named in META-INF/container.xml.
     """
-    if book is None or book.kind != KIND_CACHE or not book.chapters:
+    with zipfile.ZipFile(str(path)) as zf:
+        try:
+            match = _OPF_PATH.search(zf.read("META-INF/container.xml"))
+        except KeyError:
+            match = None
+        base = posixpath.dirname(match.group(1).decode("utf-8", errors="replace")) if match else ""
+        member = posixpath.normpath(posixpath.join(base, key) if base else key)
+        raw = zf.read(member)
+    return raw.decode("utf-8", errors="replace")
+
+
+def ensure_chapter_html(book: "ReaderBook", index: int) -> str:
+    """Refill a local EPUB chapter that trim_chapter_window dropped. Cache-backed chapters
+    are refilled by their caller (cache, then site), so this leaves them alone."""
+    ch = book.chapters[index]
+    if not (ch.html or "").strip() and book.kind == KIND_EPUB and book.epub_path and ch.key:
+        ch.html = load_epub_chapter_html(book.epub_path, ch.key)
+    return ch.html or ""
+
+
+def trim_chapter_window(book: "ReaderBook", index: int, radius: int = 2) -> None:
+    """Drop HTML for chapters far from ``index`` so a long reading session stays flat
+    in memory instead of holding every chapter ever visited (or, for an EPUB, every
+    chapter in the book: a 1,500-chapter EPUB is tens of MB of text on a 512 MB Pi).
+
+    Cache-backed chapters come back from ``cache.get_chapter``; EPUB chapters from
+    the file (``ensure_chapter_html``).
+    """
+    if book is None or not book.chapters:
+        return
+    if book.kind == KIND_EPUB and not book.epub_path:
+        return
+    if book.kind not in (KIND_CACHE, KIND_EPUB):
         return
     for ch in book.chapters:
         if abs(ch.index - index) > radius:
