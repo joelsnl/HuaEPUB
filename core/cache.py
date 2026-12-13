@@ -169,11 +169,14 @@ class NovelCache:
     # ------------------------------------------------------------------
 
     def get_chapter(self, url: str) -> Optional[str]:
-        """Return cached chapter HTML for a URL, or None."""
+        """Return cached chapter HTML for a URL, or None (also while a background
+        VACUUM holds self._lock - see _try_lock)."""
         if not self._conn or not url:
             return None
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return None
                 row = self._conn.execute(
                     "SELECT content FROM chapters WHERE url = ?", (url,)
                 ).fetchone()
@@ -246,7 +249,9 @@ class NovelCache:
         first_n = max(1, take // 2)
         last_n = max(1, take - first_n)
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return []
                 head = self._conn.execute(
                     "SELECT content FROM chapters WHERE book_key = ? AND content != '' "
                     "ORDER BY rowid ASC LIMIT ?",
@@ -292,7 +297,9 @@ class NovelCache:
         if not self._conn:
             return 0
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return 0
                 row = self._conn.execute(
                     "SELECT COUNT(*) FROM chapters WHERE book_key = ?", (book_key,)
                 ).fetchone()
@@ -307,7 +314,9 @@ class NovelCache:
         try:
             total = 0
             # SQLite default variable limit is 999 — batch conservatively
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return 0
                 for batch, placeholders in _in_clause_batches(
                     [u for u in urls if u]
                 ):
@@ -335,7 +344,9 @@ class NovelCache:
         if not self._conn:
             return {"chapters": 0, "characters": 0}
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return {"chapters": 0, "characters": 0}
                 row = self._conn.execute("SELECT COUNT(*) FROM chapters").fetchone()
                 sample = self._conn.execute(
                     "SELECT content FROM chapters WHERE content != '' "
@@ -361,7 +372,9 @@ class NovelCache:
         if not self._conn:
             return {"segments": 0, "words": 0, "characters": 0}
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return {"segments": 0, "words": 0, "characters": 0}
                 row = self._conn.execute("SELECT COUNT(*) FROM translations").fetchone()
                 sample = self._conn.execute(
                     "SELECT translated FROM translations WHERE translated != '' "
@@ -455,7 +468,9 @@ class NovelCache:
             return None
         try:
             keys = self._lookup_keys(source, backend)
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return None
                 for key in keys:
                     row = self._conn.execute(
                         "SELECT translated FROM translations WHERE key = ?", (key,)
@@ -498,7 +513,9 @@ class NovelCache:
             return {}
         found: Dict[str, str] = {}
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return {}
                 for batch, placeholders in _in_clause_batches(ordered_keys):
                     rows = self._conn.execute(
                         f"SELECT key, translated FROM translations "
@@ -573,10 +590,12 @@ class NovelCache:
                     continue
                 seen.add(key)
                 keys.append(key)
-        if not keys:
+        if not keys or self.is_vacuuming():
             return
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return
                 for batch, placeholders in _in_clause_batches(keys):
                     self._conn.execute(
                         f"DELETE FROM translations WHERE key IN ({placeholders})",
@@ -650,7 +669,9 @@ class NovelCache:
         if not self._conn or not key:
             return None
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return None
                 row = self._conn.execute(
                     "SELECT data FROM covers WHERE key = ?", (key,)
                 ).fetchone()
@@ -702,7 +723,9 @@ class NovelCache:
         if not self._conn or not source_url:
             return None
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return None
                 row = self._conn.execute(
                     "SELECT payload, fetched_at FROM chapter_lists WHERE source_url = ?",
                     (source_url.strip(),),
@@ -794,7 +817,9 @@ class NovelCache:
         if not self._conn or not source_url:
             return None
         try:
-            with self._lock:
+            with self._try_lock() as got:
+                if not got:
+                    return None
                 row = self._conn.execute(
                     "SELECT payload FROM chapter_titles_en WHERE source_url = ?",
                     (source_url.strip(),),

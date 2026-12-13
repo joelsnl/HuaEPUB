@@ -8,6 +8,15 @@ import pytest
 from core.cache import NovelCache
 
 
+def _wait_until_not_vacuuming(cache, timeout=5.0):
+    """Reads are non-blocking while a background VACUUM holds the cache's lock (see
+    core/cache.py's is_vacuuming/_try_lock), so a caller that wants a read to reflect
+    the state after an eviction must wait for the VACUUM to finish first."""
+    deadline = time.monotonic() + timeout
+    while cache.is_vacuuming() and time.monotonic() < deadline:
+        time.sleep(0.01)
+
+
 @pytest.fixture
 def cache(tmp_path):
     c = NovelCache(tmp_path / 'cache.db')
@@ -197,6 +206,10 @@ class TestCacheEviction:
         cache._max_bytes_override = 250_000
         removed = cache.maybe_evict()
         assert removed >= 1
+        # Eviction kicks off a background VACUUM (see test_eviction_defers_vacuum_to_a_
+        # background_thread); reads are non-blocking during it (see
+        # test_cache_vacuum_nonblocking.py), so wait it out before asserting on reads.
+        _wait_until_not_vacuuming(cache)
         assert cache.get_chapter("https://x/0") is None
         assert cache.get_chapter("https://x/7") == blob
         cache.close()
@@ -331,6 +344,7 @@ class TestEvictionCost:
             cache.put_chapter("b", f"https://x/{i}", "t", text)
         cache._max_bytes_override = 330_000               # room for about five of them
         removed = cache.maybe_evict()
+        _wait_until_not_vacuuming(cache)
         kept = sum(1 for i in range(10) if cache.get_chapter(f"https://x/{i}"))
         assert removed >= 1                               # the cap is enforced in bytes
         assert kept >= 3                                  # without wiping the cache
