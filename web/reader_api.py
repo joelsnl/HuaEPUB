@@ -23,6 +23,8 @@ from pydantic import BaseModel
 from core.parser import get_parser_for_url
 from core.reader import (
     KIND_CACHE,
+    KIND_EPUB,
+    ensure_chapter_html,
     fetch_reader_chapter,
     html_needs_live_translate,
     live_translate_chapter,
@@ -251,9 +253,14 @@ def build_router(ctx) -> APIRouter:
             return JSONResponse({"error": "nothing_to_read",
                                  "detail": result.error or "Nothing to read yet."}, status_code=404)
         book = result.book
-        item = ctx.readers.put(book)
         pos = get_position(book.source_url, data_dir=session.data_dir)
         idx = resume_index(book, pos)
+        ready = [book.kind == KIND_EPUB or bool((c.html or "").strip()) for c in book.chapters]
+        if book.kind == KIND_EPUB:
+            # Opening read every chapter (for the titles); keep only the ones near here.
+            trim_chapter_window(book, idx)
+            release_memory()
+        item = ctx.readers.put(book)
         return {
             "book_id": item.id,
             "url": book.source_url,
@@ -261,7 +268,7 @@ def build_router(ctx) -> APIRouter:
             "kind": book.kind,
             "index": idx,
             "scroll": float((pos or {}).get("scroll") or 0.0) if pos else 0.0,
-            "chapters": [{"index": c.index, "title": c.title, "ready": bool((c.html or "").strip())}
+            "chapters": [{"index": c.index, "title": c.title, "ready": ready[c.index]}
                          for c in book.chapters],
             "bookmarks": get_bookmarks(book.source_url, data_dir=session.data_dir),
             "notes": list_notes(book.source_url, data_dir=session.data_dir),
@@ -277,6 +284,12 @@ def build_router(ctx) -> APIRouter:
             return JSONResponse({"error": "bad_index"}, status_code=400)
         ch = book.chapters[index]
         note = ""
+        if book.kind == KIND_EPUB:
+            try:
+                with item.lock:
+                    ensure_chapter_html(book, index)
+            except Exception as exc:
+                print(f"Reader: could not read chapter {index} from the EPUB: {exc}")
         if not (ch.html or "").strip():
             if book.kind != KIND_CACHE or not ch.url:
                 return JSONResponse({"error": "not_in_epub",

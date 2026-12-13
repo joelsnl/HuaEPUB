@@ -19,6 +19,11 @@ flush()) so a long Google pass is not one SQLite commit per segment.
 
 All methods are thread-safe (single connection guarded by a lock) and
 never raise - a broken cache degrades to "no cache", not a crash.
+
+While a VACUUM compacts the file (minutes on a Raspberry Pi's SD card), reads
+return a miss and puts are skipped instead of waiting; deletes and the English
+title list are queued and run right after it. Outside a VACUUM every call
+waits its turn for the lock, so concurrent translation workers lose nothing.
 """
 
 import contextlib
@@ -70,6 +75,7 @@ class NovelCache:
     """Persistent local cache for chapters, translations, covers, and TOCs."""
 
     _COMMIT_BATCH = 200
+    _LOCK_POLL = 0.05
 
     def __init__(self, db_path, max_bytes: Optional[int] = None):
         self._lock = threading.Lock()
@@ -77,14 +83,20 @@ class NovelCache:
         self._db_path = Path(db_path)
         self._max_bytes_override = max_bytes
         self._pending = 0
-        # Held only while a background VACUUM runs (see maybe_evict): every
-        # write method checks is_vacuuming() before touching self._lock, so a
-        # busy task loop (Check, a download) never blocks on self._lock for
-        # however long VACUUM takes on this device's disk.
+        # Held for the whole of a VACUUM (background or Help -> Cache... clear), always
+        # acquired before self._lock. See _lock_unless_vacuuming.
         self._vacuum_lock = threading.Lock()
+        # Deletes asked for during a VACUUM; run by _end_vacuum_locked before it releases
+        # _vacuum_lock, so no put can land between the VACUUM and the delete.
+        self._deferred_lock = threading.Lock()
+        self._deferred: List[Tuple[str, List[Tuple[str, tuple]]]] = []
         try:
             self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
             self._conn.execute("PRAGMA journal_mode=WAL")
+            # WAL's standard pairing: commits stop fsyncing (checkpoints still do). A power
+            # cut can lose the last few commits but never corrupts the file, and everything
+            # here can be fetched or translated again. Fewer fsyncs matter on an SD card.
+            self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.execute("""
                 CREATE TABLE IF NOT EXISTS chapters (
                     url        TEXT PRIMARY KEY,
@@ -169,12 +181,12 @@ class NovelCache:
     # ------------------------------------------------------------------
 
     def get_chapter(self, url: str) -> Optional[str]:
-        """Return cached chapter HTML for a URL, or None (also while a background
-        VACUUM holds self._lock - see _try_lock)."""
+        """Return cached chapter HTML for a URL, or None (also while a VACUUM
+        runs - see _lock_unless_vacuuming)."""
         if not self._conn or not url:
             return None
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return None
                 row = self._conn.execute(
@@ -185,44 +197,81 @@ class NovelCache:
             return None
 
     def is_vacuuming(self) -> bool:
-        """True while a background VACUUM (see maybe_evict) is compacting the
-        database. Checked up front by every write method, before doing any
-        work (building the payload, json.dumps, ...) that a skipped write
-        would waste. The actual guard against blocking on self._lock for the
-        vacuum's duration is try_lock() below, which a check-then-acquire
-        here could still race: this one is just a cheap early-out."""
+        """True while a VACUUM is compacting the database. Puts check it up front
+        so a skipped write wastes no work (building the payload, json.dumps)."""
         return self._vacuum_lock.locked()
 
     @contextlib.contextmanager
-    def _try_lock(self):
-        """Context manager that holds self._lock, or skips the body.
+    def _lock_unless_vacuuming(self):
+        """Hold self._lock for the body (yield True), or give up while a VACUUM runs (False).
 
-        Unlike ``with self._lock:``, never blocks: if the lock is busy right
-        now, acquiring it fails and the body does not run. Every write
-        method uses this instead of a blocking acquire, specifically so a
-        write never waits out a background VACUUM's hold on self._lock,
-        however long that takes (device-dependent; minutes on slow disk).
-        is_vacuuming() alone cannot guarantee this: it can be checked True
-        between that check and the write's own lock attempt, re-opening the
-        same stall this exists to prevent. A write skipped this way is lost,
-        not queued — acceptable for cache data that can be recomputed or
-        refetched, which is the whole cache's contract already (see
-        is_vacuuming's docstring and every write method's module-level use
-        of it)."""
-        if self._lock.acquire(blocking=False):
-            try:
-                yield True
-            finally:
+        Waits for ordinary holders: another thread's query or commit takes milliseconds,
+        and translation runs many workers that all read and write here. Giving up on any
+        busy lock (the first version of this guard) dropped ~94% of 32 threads' writes and
+        turned cached chapters into false misses. Only a VACUUM holds the lock for minutes
+        (10+ on a Raspberry Pi's SD card); then a miss or a skipped put is cheaper than a
+        frozen download. _vacuum_lock is taken before the VACUUM takes self._lock, so a
+        caller waiting here always sees is_vacuuming() by the time the VACUUM holds it.
+        """
+        got = False
+        while not got:
+            got = self._lock.acquire(timeout=self._LOCK_POLL)
+            if not got and self.is_vacuuming():
+                break
+        try:
+            yield got
+        finally:
+            if got:
                 self._lock.release()
-        else:
-            yield False
+
+    def _write_or_defer(self, action: str, statements: List[Tuple[str, tuple]]) -> None:
+        """Run ``statements`` in one commit, or queue them to run right after a VACUUM.
+
+        For deletes and the English title list: unlike a skipped put, a lost delete leaves
+        a removed book's data behind and a lost title list leaves the book in Chinese.
+        """
+        if not self._conn or not statements:
+            return
+        while True:
+            with self._deferred_lock:
+                if self.is_vacuuming():
+                    self._deferred.append((action, statements))
+                    return
+            try:
+                with self._lock_unless_vacuuming() as got:
+                    if got:
+                        self._run_statements_locked(statements)
+                        return
+            except Exception as exc:
+                _cache_write_failed(action, exc)
+                return
+            # A VACUUM started between the check and the lock: queue it on the next pass.
+
+    def _run_statements_locked(self, statements: List[Tuple[str, tuple]]) -> None:
+        for sql, params in statements:
+            self._conn.execute(sql, params)
+        self._conn.commit()
+        self._pending = 0
+
+    def _end_vacuum_locked(self) -> None:
+        """Run deletes queued during the VACUUM, then release _vacuum_lock. Caller holds
+        self._lock, so no put can land between the VACUUM and these deletes."""
+        with self._deferred_lock:
+            queued, self._deferred = self._deferred, []
+            for action, statements in queued:
+                try:
+                    if self._conn is not None:
+                        self._run_statements_locked(statements)
+                except Exception as exc:
+                    _cache_write_failed(action, exc)
+            self._vacuum_lock.release()
 
     def put_chapter(self, book_key: str, url: str, title: str, content: str):
         """Store successfully downloaded chapter HTML."""
         if not self._conn or not url or not content or self.is_vacuuming():
             return
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return
                 self._conn.execute(
@@ -249,7 +298,7 @@ class NovelCache:
         first_n = max(1, take // 2)
         last_n = max(1, take - first_n)
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return []
                 head = self._conn.execute(
@@ -297,7 +346,7 @@ class NovelCache:
         if not self._conn:
             return 0
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return 0
                 row = self._conn.execute(
@@ -314,7 +363,7 @@ class NovelCache:
         try:
             total = 0
             # SQLite default variable limit is 999 — batch conservatively
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return 0
                 for batch, placeholders in _in_clause_batches(
@@ -344,7 +393,7 @@ class NovelCache:
         if not self._conn:
             return {"chapters": 0, "characters": 0}
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return {"chapters": 0, "characters": 0}
                 row = self._conn.execute("SELECT COUNT(*) FROM chapters").fetchone()
@@ -372,7 +421,7 @@ class NovelCache:
         if not self._conn:
             return {"segments": 0, "words": 0, "characters": 0}
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return {"segments": 0, "words": 0, "characters": 0}
                 row = self._conn.execute("SELECT COUNT(*) FROM translations").fetchone()
@@ -397,38 +446,23 @@ class NovelCache:
 
     def clear_book(self, book_key: str):
         """Drop all cached chapters for a book (force fresh download)."""
-        if not self._conn:
-            return
-        try:
-            with self._lock:
-                self._conn.execute("DELETE FROM chapters WHERE book_key = ?", (book_key,))
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("clear_book", exc)
+        self._write_or_defer(
+            "clear_book", [("DELETE FROM chapters WHERE book_key = ?", (book_key,))]
+        )
 
     def delete_cover(self, cover_url: str = "", source_url: str = ""):
         key = self.cover_key(cover_url, source_url)
-        if not self._conn or not key:
+        if not key:
             return
-        try:
-            with self._lock:
-                self._conn.execute("DELETE FROM covers WHERE key = ?", (key,))
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("delete_cover", exc)
+        self._write_or_defer("delete_cover", [("DELETE FROM covers WHERE key = ?", (key,))])
 
     def delete_chapter_list(self, source_url: str):
-        if not self._conn or not source_url:
+        if not source_url:
             return
-        try:
-            with self._lock:
-                self._conn.execute(
-                    "DELETE FROM chapter_lists WHERE source_url = ?",
-                    (source_url.strip(),),
-                )
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("delete_chapter_list", exc)
+        self._write_or_defer(
+            "delete_chapter_list",
+            [("DELETE FROM chapter_lists WHERE source_url = ?", (source_url.strip(),))],
+        )
 
     def purge_book(self, source_url: str, cover_url: str = ""):
         """Drop chapter HTML, TOC snapshot, English titles, and cover bytes for one novel."""
@@ -468,7 +502,7 @@ class NovelCache:
             return None
         try:
             keys = self._lookup_keys(source, backend)
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return None
                 for key in keys:
@@ -513,7 +547,7 @@ class NovelCache:
             return {}
         found: Dict[str, str] = {}
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return {}
                 for batch, placeholders in _in_clause_batches(ordered_keys):
@@ -540,7 +574,7 @@ class NovelCache:
             return
         try:
             key = self._translation_key(source, backend)
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return
                 self._conn.execute(
@@ -562,7 +596,7 @@ class NovelCache:
         if not self._conn or self.is_vacuuming():
             return
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return
                 if self._pending:
@@ -590,20 +624,12 @@ class NovelCache:
                     continue
                 seen.add(key)
                 keys.append(key)
-        if not keys or self.is_vacuuming():
+        if not keys:
             return
-        try:
-            with self._try_lock() as got:
-                if not got:
-                    return
-                for batch, placeholders in _in_clause_batches(keys):
-                    self._conn.execute(
-                        f"DELETE FROM translations WHERE key IN ({placeholders})",
-                        batch,
-                    )
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("delete_translations", exc)
+        self._write_or_defer("delete_translations", [
+            (f"DELETE FROM translations WHERE key IN ({placeholders})", tuple(batch))
+            for batch, placeholders in _in_clause_batches(keys)
+        ])
 
     def get_chapter_translation(
         self, fingerprint: str, backend: str
@@ -669,7 +695,7 @@ class NovelCache:
         if not self._conn or not key:
             return None
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return None
                 row = self._conn.execute(
@@ -692,7 +718,7 @@ class NovelCache:
         if not self._conn or not key or not data or self.is_vacuuming():
             return
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return
                 self._conn.execute(
@@ -723,7 +749,7 @@ class NovelCache:
         if not self._conn or not source_url:
             return None
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return None
                 row = self._conn.execute(
@@ -795,7 +821,7 @@ class NovelCache:
             if not payload:
                 return
             stored_at = time.time() if fetched_at is None else float(fetched_at)
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return
                 self._conn.execute(
@@ -817,7 +843,7 @@ class NovelCache:
         if not self._conn or not source_url:
             return None
         try:
-            with self._try_lock() as got:
+            with self._lock_unless_vacuuming() as got:
                 if not got:
                     return None
                 row = self._conn.execute(
@@ -856,28 +882,22 @@ class NovelCache:
                     title = getattr(item, "title", "") or ""
                 if url:
                     payload.append({"url": url, "title": title})
-            with self._lock:
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO chapter_titles_en (source_url, payload) "
-                    "VALUES (?, ?)",
-                    (source_url.strip(), json.dumps(payload, ensure_ascii=False)),
-                )
-                self._conn.commit()
+            encoded = json.dumps(payload, ensure_ascii=False)
         except Exception as exc:
             _cache_write_failed("put_english_chapter_titles", exc)
+            return
+        self._write_or_defer("put_english_chapter_titles", [(
+            "INSERT OR REPLACE INTO chapter_titles_en (source_url, payload) VALUES (?, ?)",
+            (source_url.strip(), encoded),
+        )])
 
     def delete_english_chapter_titles(self, source_url: str):
-        if not self._conn or not source_url:
+        if not source_url:
             return
-        try:
-            with self._lock:
-                self._conn.execute(
-                    "DELETE FROM chapter_titles_en WHERE source_url = ?",
-                    (source_url.strip(),),
-                )
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("delete_english_chapter_titles", exc)
+        self._write_or_defer(
+            "delete_english_chapter_titles",
+            [("DELETE FROM chapter_titles_en WHERE source_url = ?", (source_url.strip(),))],
+        )
 
     # ------------------------------------------------------------------
     # Size cap / LRU eviction
@@ -946,7 +966,7 @@ class NovelCache:
         pages and the WAL only leave the file on VACUUM / checkpoint, and measuring the data
         row by row after every write is too slow on a Raspberry Pi.
         """
-        if not self._conn:
+        if not self._conn or self.is_vacuuming():
             return 0
         cap = self._cap_bytes()
         if cap <= 0:
@@ -960,7 +980,9 @@ class NovelCache:
             ("translations", "key", "created_at"),
         )
         try:
-            with self._lock:
+            with self._lock_unless_vacuuming() as got:
+                if not got:
+                    return 0
                 payload = self._used_bytes_unlocked()
                 if payload <= cap:
                     return 0  # the usual case: no commit, no scan
@@ -993,60 +1015,62 @@ class NovelCache:
                 # (observed: 10+ minutes on a Raspberry Pi's SD card). Deferred to a
                 # background thread, guarded by self._vacuum_lock, so the caller (a Check
                 # or download loop that must stay responsive to Cancel) never blocks on
-                # it: every write method checks is_vacuuming() first and skips its write
-                # rather than waiting on self._lock for however long this takes.
+                # it: see _lock_unless_vacuuming.
                 if self._vacuum_lock.acquire(blocking=False):
                     threading.Thread(target=self._vacuum_in_background, daemon=True).start()
         except Exception as e:
             print(f"Warning: cache eviction failed: {e}")
         return removed
 
+    def _vacuum_locked(self) -> None:
+        """VACUUM and shrink the WAL. Caller holds _vacuum_lock and self._lock."""
+        if self._pending:
+            # VACUUM refuses to run inside the open transaction a batched put leaves.
+            self._conn.commit()
+            self._pending = 0
+        self._conn.execute("VACUUM")
+        self._conn.commit()
+        self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+
     def _vacuum_in_background(self) -> None:
-        try:
-            with self._lock:
+        with self._lock:
+            try:
                 if self._conn is not None:
-                    self._conn.execute("VACUUM")
-                    self._conn.commit()
-                    self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            now_mb = self.file_size_bytes() / (1024 * 1024)
-            print(f"Cache vacuum finished. Now {now_mb:.1f} MB.")
-        except Exception as e:
-            print(f"Warning: cache vacuum failed: {e}")
-        finally:
-            self._vacuum_lock.release()
+                    self._vacuum_locked()
+                    now_mb = self.file_size_bytes() / (1024 * 1024)
+                    print(f"Cache vacuum finished. Now {now_mb:.1f} MB.")
+            except Exception as e:
+                print(f"Warning: cache vacuum failed: {e}")
+            finally:
+                self._end_vacuum_locked()
 
-    def clear_chapter_data(self):
-        """Drop chapter HTML, covers, and TOC snapshots. Keep translations."""
+    def _clear_tables(self, action: str, tables: Sequence[str]) -> None:
+        """Delete every row of ``tables`` and VACUUM, holding _vacuum_lock throughout so
+        other threads skip or queue (as for a background VACUUM) instead of waiting."""
         if not self._conn:
             return
-        try:
-            with self._lock:
-                self._conn.execute("DELETE FROM chapters")
-                self._conn.execute("DELETE FROM covers")
-                self._conn.execute("DELETE FROM chapter_lists")
-                self._conn.commit()
-                self._pending = 0
-                self._conn.execute("VACUUM")
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("clear_chapter_data", exc)
-
-    def clear_all(self):
-        """Drop every cache table, including translations."""
-        if not self._conn:
-            return
-        try:
-            with self._lock:
-                for table in (
-                    "chapters", "covers", "chapter_lists", "chapter_titles_en", "translations",
-                ):
+        self._vacuum_lock.acquire()
+        with self._lock:
+            try:
+                for table in tables:
                     self._conn.execute(f"DELETE FROM {table}")
                 self._conn.commit()
                 self._pending = 0
-                self._conn.execute("VACUUM")
-                self._conn.commit()
-        except Exception as exc:
-            _cache_write_failed("clear_all", exc)
+                self._vacuum_locked()
+            except Exception as exc:
+                _cache_write_failed(action, exc)
+            finally:
+                self._end_vacuum_locked()
+
+    def clear_chapter_data(self):
+        """Drop chapter HTML, covers, and TOC snapshots. Keep translations."""
+        self._clear_tables("clear_chapter_data", ("chapters", "covers", "chapter_lists"))
+
+    def clear_all(self):
+        """Drop every cache table, including translations."""
+        self._clear_tables("clear_all", (
+            "chapters", "covers", "chapter_lists", "chapter_titles_en", "translations",
+        ))
 
     def close(self):
         if self._conn:

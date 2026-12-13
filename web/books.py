@@ -9,14 +9,18 @@ folder and Library as one built at the PC.
 from __future__ import annotations
 
 import dataclasses
+import json
 import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from core import tasks as core_tasks
+from core.atomic_io import atomic_write_json
 from core.download_job import (
     book_job,
     clear_job,
     entries_from_job,
+    job_chapter_urls,
     job_display_title,
     library_update_all_job,
     load_job,
@@ -34,7 +38,7 @@ from core.download_runner import (
 )
 from web.options import job_options
 from web.preview import Preview, PreviewError, build_preview, translate_preview
-from web.tasks import TaskContext, TaskManager
+from web.tasks import Busy, TaskContext, TaskManager
 
 MAX_MULTI = 50
 
@@ -336,6 +340,72 @@ def start_resume(manager: TaskManager):
     raise ResumeError(f"Unknown job type: {kind}")
 
 
+AUTO_RESUME_TRIES = 3
+AUTO_RESUME_FILE = "auto_resume.json"
+
+
+def _auto_resume_path(data_dir) -> Path:
+    return Path(data_dir) / AUTO_RESUME_FILE
+
+
+def forget_auto_resume(data_dir) -> None:
+    """Start the no-progress count over (the job ended, or a person resumed it)."""
+    try:
+        _auto_resume_path(data_dir).unlink()
+    except OSError:
+        pass
+
+
+def _job_progress(job: Dict[str, Any], cache) -> List[int]:
+    units = job.get("novels") or job.get("entries") or []
+    done = sum(1 for u in units if u.get("done"))
+    urls = job_chapter_urls(job)
+    cached = cache.count_cached_urls(urls) if cache is not None and urls else 0
+    return [done, int(cached)]
+
+
+def auto_resume_on_start(manager: TaskManager, log=print):
+    """Headless start: pick a download that a restart interrupted back up, with nobody at a
+    browser to press Resume (a RAM watchdog reboot, a crash, an app update, a power cut).
+
+    A download the person paused stays paused. A job that hangs or crashes the server would
+    otherwise come back on every restart, so after AUTO_RESUME_TRIES automatic starts in a
+    row with no new cached chapter or finished book it is left for the Resume banner.
+    """
+    session = manager.session
+    job = load_job(session.data_dir)
+    if not job:
+        forget_auto_resume(session.data_dir)
+        return None
+    title = job_display_title(job)
+    if job.get("user_paused"):
+        log(f"Saved download is paused: {title}. Resume it from the app.")
+        return None
+    path = _auto_resume_path(session.data_dir)
+    progress = _job_progress(job, session.cache)
+    try:
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        state = {}
+    tries = int(state.get("tries") or 0) if state.get("progress") == progress else 0
+    if tries >= AUTO_RESUME_TRIES:
+        log(f"Not resuming {title} again: {tries} automatic resumes made no progress. "
+            "Resume or discard it from the app.")
+        return None
+    try:
+        atomic_write_json(path, {"tries": tries + 1, "progress": progress}, fsync=True)
+    except OSError as exc:
+        log(f"Not resuming {title} automatically: {exc}")
+        return None
+    try:
+        task = start_resume(manager)
+    except (ResumeError, Busy) as exc:
+        log(f"Could not resume {title}: {exc}")
+        return None
+    log(f"Resumed the interrupted download: {title}")
+    return task
+
+
 def start_install(manager, what: str):
     """Download a model onto the machine that is serving. Does not install Ollama itself."""
     kind = (what or "").strip()
@@ -364,10 +434,13 @@ def start_install(manager, what: str):
                     return {"cancelled": True}
                 ensure_nmt_model(log=log, cancelled=cancelled)
             elif kind == "polish":
-                from core.polish.hardware import detect_device
+                from core.polish.hardware import detect_device, local_polish_ram_problem
                 from core.polish.serve import install_llama_server, resolve_gguf
 
                 profile = detect_device()
+                too_small = local_polish_ram_problem(profile)
+                if too_small:
+                    raise RuntimeError(f"{too_small} Nothing was downloaded.")
                 if cancelled():
                     return {"cancelled": True}
                 install_llama_server(profile, download=True, log=log)

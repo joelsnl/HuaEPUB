@@ -66,6 +66,9 @@ translates; a local language model then copy-edits the awkward English in the sa
   it). Later runs reuse it.
 - The model size follows your hardware: roughly **3B** on CPU or low VRAM, **7B** on mid-range
   GPUs, **14B** with plenty of VRAM (NVIDIA CUDA, AMD Vulkan or Apple Silicon).
+- It needs about **4 GB of RAM**. On a smaller machine (a Raspberry Pi Zero, for instance) Polish
+  downloads nothing and doesn't start; the book is saved with the machine translation and the log
+  says why. A llama.cpp, vLLM or Ollama server that is already running is still used.
 - Only awkward spans go to the model. Fluent sentences, titles and leftover Chinese are copied
   as they are, and polished spans are reused from the translations table in `cache.db`.
 - If llama.cpp is already listening on `:8080` (or vLLM on `:8000`) that server is used. If Ollama
@@ -85,7 +88,9 @@ pip install -r requirements-nmt.txt   # ctranslate2 + sentencepiece + CUDA 12 li
 ```
 
 The first **translate** pass (after the chapters are fetched) downloads Helsinki-NLP
-**opus-mt-zh-en** (about 320 MB) into `~/.huaepub/nmt/`, once rather than per chapter. Quality is
+**opus-mt-zh-en** (about 320 MB) into `~/.huaepub/nmt/`, once rather than per chapter. Each file is
+checked against the SHA-256 that Hugging Face publishes for it, and a file that doesn't match is
+deleted rather than used. Quality is
 below Google plus Polish; run Polish English after it if you want a copy-edit. The model stays on
 this PC.
 

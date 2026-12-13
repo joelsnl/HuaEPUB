@@ -9,8 +9,8 @@ from core.cache import NovelCache
 
 
 def _wait_until_not_vacuuming(cache, timeout=5.0):
-    """Reads are non-blocking while a background VACUUM holds the cache's lock (see
-    core/cache.py's is_vacuuming/_try_lock), so a caller that wants a read to reflect
+    """Reads return a miss while a background VACUUM runs (see core/cache.py's
+    is_vacuuming/_lock_unless_vacuuming), so a caller that wants a read to reflect
     the state after an eviction must wait for the VACUUM to finish first."""
     deadline = time.monotonic() + timeout
     while cache.is_vacuuming() and time.monotonic() < deadline:
@@ -261,24 +261,103 @@ class TestCacheEviction:
         assert not cache.is_vacuuming()
         cache.close()
 
-    def test_write_does_not_block_on_a_lock_grabbed_after_is_vacuuming_check(self, cache):
-        """A real bug caught live on the Pi, after the fix above: is_vacuuming()
-        can return False and then the background vacuum thread grabs
-        self._lock before this call reaches its own `with self._lock:` for
-        the actual write — a check-then-act race, since the two are not one
-        atomic step. A write must never block on self._lock for any reason
-        (vacuum or otherwise): it must attempt the lock without waiting, and
-        skip the write if it is held, which this test confirms directly
-        (without needing to reproduce the exact vacuum race) by holding
-        self._lock itself and checking put_chapter returns promptly anyway."""
-        cache._lock.acquire()
+    def test_write_gives_up_when_a_vacuum_starts_after_its_is_vacuuming_check(self, cache):
+        """A real bug caught live on the Pi: is_vacuuming() can return False and then the
+        background vacuum grabs self._lock before the write reaches it. The write must
+        notice the VACUUM while waiting and give up, not wait it out."""
+        cache._lock.acquire()  # someone else's quick query; no VACUUM yet
+        done = threading.Event()
+        worker = threading.Thread(
+            target=lambda: (cache.put_chapter("b", "https://x/held", "t", "c"), done.set()),
+            daemon=True,
+        )
+        worker.start()
+        time.sleep(0.2)
+        assert not done.is_set()          # waiting its turn, as it should
+        cache._vacuum_lock.acquire()      # now a VACUUM "starts" and keeps the lock
         try:
-            t0 = time.monotonic()
-            cache.put_chapter("b", "https://x/held", "t", "c")
-            assert time.monotonic() - t0 < 1.0
+            assert done.wait(1.0)         # gave up within a poll or two
         finally:
+            cache._vacuum_lock.release()
             cache._lock.release()
         assert cache.get_chapter("https://x/held") is None
+
+    def test_a_short_lock_hold_delays_a_write_instead_of_dropping_it(self, cache):
+        """The first version of the guard skipped a write whenever the lock was busy at all,
+        so translation workers racing each other silently lost most of their writes."""
+        cache._lock.acquire()
+        threading.Timer(0.2, cache._lock.release).start()
+        cache.put_chapter("b", "https://x/late", "t", "c")
+        assert cache.get_chapter("https://x/late") == "c"
+
+    def test_concurrent_translation_writes_are_all_kept(self, cache):
+        threads, per = 16, 100
+
+        def work(t):
+            for i in range(per):
+                cache.put_translation(f"源 {t}-{i}", f"text {t}-{i}", "google", commit=False)
+
+        pool = [threading.Thread(target=work, args=(t,)) for t in range(threads)]
+        for th in pool:
+            th.start()
+        for th in pool:
+            th.join()
+        cache.flush()
+        stored = cache._conn.execute("SELECT COUNT(*) FROM translations").fetchone()[0]
+        assert stored == threads * per
+        found = cache.get_translations_bulk([f"源 {t}-{i}" for t in range(threads)
+                                             for i in range(per)], ["google"])
+        assert len(found) == threads * per
+
+    def test_deletes_during_a_vacuum_are_queued_and_run_after_it(self, cache):
+        url = "https://book/1"
+        cache.put_chapter(url, f"{url}/c1", "t", "c")
+        cache.put_chapter_list(url, [{"url": f"{url}/c1", "title": "t"}])
+        cache.put_cover(b"img", source_url=url)
+        cache.put_english_chapter_titles(url, [{"url": f"{url}/c1", "title": "Old"}])
+        cache.put_english_chapter_titles("https://book/2", [{"url": "x", "title": "Old"}])
+
+        cache._vacuum_lock.acquire()
+        cache._lock.acquire()  # what _vacuum_in_background holds during VACUUM
+        t0 = time.monotonic()
+        cache.purge_book(url)
+        cache.put_english_chapter_titles("https://book/2", [{"url": "x", "title": "New"}])
+        assert time.monotonic() - t0 < 1.0
+        cache._end_vacuum_locked()  # the VACUUM finishes: queued writes run, flag drops
+        cache._lock.release()
+
+        assert not cache.is_vacuuming()
+        assert cache.get_chapter(f"{url}/c1") is None
+        assert cache.get_chapter_list(url) is None
+        assert cache.get_cover(source_url=url) is None
+        assert cache.get_english_chapter_titles(url) is None
+        assert cache.get_english_chapter_titles("https://book/2")[0]["title"] == "New"
+
+    def test_clear_all_lets_other_threads_skip_instead_of_wait(self, cache):
+        cache.put_chapter("b", "https://x/1", "t", "c")
+        real_vacuum = cache._vacuum_locked
+        in_vacuum = threading.Event()
+        release = threading.Event()
+
+        def slow_vacuum():
+            in_vacuum.set()
+            release.wait(5)
+            real_vacuum()
+
+        cache._vacuum_locked = slow_vacuum
+        clearer = threading.Thread(target=cache.clear_all, daemon=True)
+        clearer.start()
+        assert in_vacuum.wait(5)
+        t0 = time.monotonic()
+        assert cache.get_chapter("https://x/1") is None
+        cache.delete_cover(cover_url="https://x/cover.jpg")
+        assert time.monotonic() - t0 < 1.0
+        release.set()
+        clearer.join(5)
+        assert not cache.is_vacuuming()
+
+    def test_synchronous_is_normal(self, cache):
+        assert cache._conn.execute("PRAGMA synchronous").fetchone()[0] == 1  # NORMAL
 
     def test_batch_put_translation_visible_after_flush(self, cache):
         cache.put_translation("你好", "Hello", "google", commit=False)
@@ -314,7 +393,8 @@ class TestEvictionCost:
         blob = "x" * 100_000
         for i in range(60):
             cache.put_chapter("old-book", f"https://old/{i}", "t", blob)
-        cache.clear_chapter_data()                      # rows gone, file keeps its size
+        cache._conn.execute("DELETE FROM chapters")     # rows gone, file keeps its size
+        cache._conn.commit()
         cache._max_bytes_override = cap
         assert cache.file_size_bytes() > cap
         return cache

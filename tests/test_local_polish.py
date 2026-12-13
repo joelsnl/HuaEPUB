@@ -128,3 +128,53 @@ def test_github_latest_release_uses_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(serve, "safe_http_request", boom)
     data = serve.github_latest_release()
     assert data["tag_name"] == "cached"
+
+
+def _cpu_profile(ram_mb):
+    from core.polish.hardware import DeviceProfile
+
+    return DeviceProfile(name="cpu", backend="cpu", vram_mb=0, ram_mb=ram_mb, max_params_b=3.0,
+                         num_ctx=2048, max_chars=700, workers=1, skip_mode="aggressive", notes=[])
+
+
+def test_polish_refuses_to_start_a_model_on_a_small_machine(monkeypatch):
+    """A 512 MB Pi Zero 2 W must not download a 2 GB GGUF and then run out of memory."""
+    from core.polish import serve
+
+    monkeypatch.setattr(serve, "server_running", lambda host: False)
+    monkeypatch.setattr(serve, "ollama_is_up", lambda: False)
+    monkeypatch.setattr(serve, "install_llama_server",
+                        lambda *a, **k: pytest.fail("downloaded llama.cpp on a 512 MB machine"))
+    with pytest.raises(EngineError, match="about 4 GB of RAM"):
+        serve.start_llama_server(_cpu_profile(416), download=True)
+
+
+def test_polish_ram_floor_lets_an_ordinary_pc_through():
+    from core.polish.hardware import MIN_LOCAL_POLISH_RAM_MB, local_polish_ram_problem
+
+    assert local_polish_ram_problem(_cpu_profile(16000)) is None
+    assert local_polish_ram_problem(_cpu_profile(MIN_LOCAL_POLISH_RAM_MB)) is None
+    assert "1900 MB" in local_polish_ram_problem(_cpu_profile(1900))
+
+
+def test_browser_polish_install_refuses_on_a_small_machine(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from core.polish import hardware, serve
+    from core.session import AppSession
+    from web import books
+    from web.tasks import TaskManager
+
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    monkeypatch.setattr(hardware, "detect_device", lambda: _cpu_profile(416))
+    monkeypatch.setattr(serve, "install_llama_server",
+                        lambda *a, **k: pytest.fail("downloaded llama.cpp on a 512 MB machine"))
+    session = AppSession()
+    try:
+        manager = TaskManager(session, file_roots=lambda: [])
+        task = books.start_install(manager, "polish")
+        manager.wait(5)
+        snap = task.snapshot()
+        assert snap["state"] == "error" and "4 GB of RAM" in snap["error"]
+    finally:
+        session.cache.close()

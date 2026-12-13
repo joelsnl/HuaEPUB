@@ -371,8 +371,7 @@ class TaskManager:
             return
         try:
             if ctrl.active_job:
-                ctrl.active_job["status"] = "paused"
-                ctrl.persist_job(force=True)
+                ctrl.persist_job(force=True, status="paused")
         except Exception:
             pass
         keep = ctrl.active_job

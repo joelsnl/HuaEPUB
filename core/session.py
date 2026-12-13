@@ -57,8 +57,7 @@ class AppSession:
     def close(self):
         try:
             if self.control.is_downloading and self.control.active_job:
-                self.control.active_job["status"] = "paused"
-                self.control.persist_job(force=True)
+                self.control.persist_job(force=True, status="paused")
         except Exception:
             pass
         try:

@@ -20,7 +20,9 @@ from rich.console import Console
 from rich.progress import BarColumn, DownloadColumn, Progress, TextColumn, TransferSpeedColumn
 
 from core.polish.engine import EngineError, classify_host
-from core.polish.hardware import DeviceProfile, cuda_driver_major, estimate_params_b
+from core.polish.hardware import (
+    DeviceProfile, cuda_driver_major, estimate_params_b, local_polish_ram_problem,
+)
 from core.polish.paths import cache_dir, env_value
 from core.security import (
     github_asset_digest,
@@ -344,14 +346,16 @@ def download_file(
                         continue
                     handle.write(chunk)
                     progress.advance(task, len(chunk))
-        tmp.replace(dest)
         digest = (expected_sha256 or "").strip()
         if digest:
+            # Check before the rename, so a crash in between never leaves an unchecked
+            # file where a later run would take it as already downloaded.
             try:
-                verify_sha256(dest, digest)
+                verify_sha256(tmp, digest)
             except ValueError as exc:
-                dest.unlink(missing_ok=True)
+                tmp.unlink(missing_ok=True)
                 raise EngineError(str(exc)) from exc
+        tmp.replace(dest)
         log(f"Saved {dest} ({dest.stat().st_size / (1024 * 1024):.1f} MB)")
     finally:
         try:
@@ -608,6 +612,9 @@ def start_llama_server(
             "Quit it from the tray icon (Quit Ollama), not by closing the window, then retry. "
             "This tool reads the GGUF from disk and never runs ollama.exe."
         )
+    too_small = local_polish_ram_problem(profile)
+    if too_small:
+        raise EngineError(too_small)
 
     exe = install_llama_server(profile, download=download, log=log)
     gguf, alias = resolve_gguf(profile, download=download, log=log)

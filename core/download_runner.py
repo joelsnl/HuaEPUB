@@ -224,13 +224,17 @@ class DownloadControl:
         self.is_paused = not self.is_paused
         return self.is_paused
 
-    def persist_job(self, force: bool = False):
+    def persist_job(self, force: bool = False, status: Optional[str] = None):
+        """Save the resume point. ``status`` overrides the running/paused flag (a shutdown
+        saves "paused" without the person having pressed Pause)."""
         if not self.active_job or not self.data_dir:
             return
         self.job_save_counter += 1
         if not force and self.job_save_counter % 10 != 0:
             return
-        self.active_job["status"] = "paused" if self.is_paused else "running"
+        self.active_job["status"] = status or ("paused" if self.is_paused else "running")
+        # Only a person's Pause keeps a headless restart from resuming it (auto_resume_on_start).
+        self.active_job["user_paused"] = bool(self.is_paused)
         save_job(self.active_job, self.data_dir)
 
     def wait_while_paused(self, set_status: Optional[StatusFn] = None) -> float:

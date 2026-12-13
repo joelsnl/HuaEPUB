@@ -304,6 +304,22 @@ def detect_device() -> DeviceProfile:
     )
 
 
+# The smallest polish model (Qwen2.5 3B Q4_K_M) is a ~2 GB GGUF that llama.cpp maps whole,
+# plus its KV cache, the app and the OS. Below this much RAM it cannot run: on a 512 MB
+# Raspberry Pi Zero 2 W it would only download 2 GB and then run the machine out of memory.
+MIN_LOCAL_POLISH_RAM_MB = 3500
+
+
+def local_polish_ram_problem(profile: DeviceProfile) -> str | None:
+    """Why this machine is too small to run a polish model itself, or None when it is not."""
+    if profile.ram_mb >= MIN_LOCAL_POLISH_RAM_MB:
+        return None
+    return (
+        f"Polish needs about 4 GB of RAM to run its model on this computer, "
+        f"and this one has {profile.ram_mb} MB."
+    )
+
+
 def estimate_params_b(model: str) -> float:
     name = model.lower()
     match = re.search(r"(\d+(?:\.\d+)?)\s*b\b", name)

@@ -11,7 +11,9 @@ from core.reader import (
     KIND_EPUB,
     ReaderBook,
     ReaderChapter,
+    ensure_chapter_html,
     find_local_epub,
+    load_epub_chapter_html,
     html_needs_live_translate,
     next_cache_prefetch_index,
     reader_fetch_waits,
@@ -185,7 +187,7 @@ class TestTrimChapterWindow:
         kept = {ch.index for ch in book.chapters if ch.html}
         assert kept == {3, 4, 5, 6, 7}
 
-    def test_leaves_epub_books_alone(self):
+    def test_leaves_an_epub_book_without_its_file_alone(self):
         book = ReaderBook(
             source_url="https://example.com/book",
             title="Book",
@@ -370,3 +372,66 @@ def test_position_saved_against_an_older_epub_keeps_its_chapter_number(tmp_path)
                  chapter_index=2, data_dir=tmp_path)  # what a pre-3.1.6 reader saved
     _build(dest, [1, 2, 3, 4, 5])
     assert _reopen(dest, tmp_path) == 2
+
+
+class TestEpubWindow:
+    """A long EPUB must not stay whole in memory while it is read (a 512 MB Pi)."""
+
+    @staticmethod
+    def _long_book(tmp_path, count=12):
+        dest = tmp_path / "books"
+        dest.mkdir(parents=True, exist_ok=True)
+        epub = dest / "Long.epub"
+        info = NovelInfo(title="Long", author="A", source_url="https://example.com/long")
+        chapters = [Chapter(title=f"Chapter {i}", url=f"https://example.com/long/{i}",
+                            content=f"<p>Words of chapter {i}.</p>") for i in range(1, count + 1)]
+        EPUBBuilder().build(info, chapters, str(epub))
+        result = resolve_reader_book(source_url="https://example.com/long", title="Long",
+                                     output_path=str(epub), output_dir=str(dest))
+        return result.book
+
+    def test_trims_epub_chapters_and_reads_them_back_from_the_file(self, tmp_path):
+        book = self._long_book(tmp_path)
+        assert book.kind == KIND_EPUB and book.epub_path
+        from lxml import html as lxml_html
+
+        def body(markup):
+            return lxml_html.tostring(lxml_html.fromstring(sanitize_reader_html(markup)).body,
+                                      encoding="unicode")
+
+        before = {ch.index: body(ch.html) for ch in book.chapters}
+        trim_chapter_window(book, 0, radius=2)
+        assert {ch.index for ch in book.chapters if ch.html} == {0, 1, 2}
+        far = len(book.chapters) - 1
+        html = ensure_chapter_html(book, far)
+        assert f"chapter {far + 1}." in html
+        assert body(html) == before[far]
+
+    def test_reads_one_chapter_from_the_zip(self, tmp_path):
+        book = self._long_book(tmp_path, count=3)
+        ch = book.chapters[1]
+        assert "Words of chapter 2." in load_epub_chapter_html(book.epub_path, ch.key)
+
+
+class TestSanitizeEpubChapters:
+    def test_an_epub_chapter_with_an_xml_declaration_is_sanitized(self):
+        chapter = (
+            "<?xml version='1.0' encoding='utf-8'?>\n<!DOCTYPE html>\n"
+            '<html xmlns="http://www.w3.org/1999/xhtml"><body>'
+            '<p onclick="steal()">Hi</p><script>steal()</script>'
+            '<a href="https://evil.example/x">away</a></body></html>'
+        )
+        out = sanitize_reader_html(chapter)
+        assert "Hi" in out and "away" in out
+        assert "<script" not in out and "onclick" not in out and "href" not in out
+
+    def test_markup_that_will_not_parse_comes_back_as_escaped_text(self, monkeypatch):
+        import core.reader as reader
+
+        def refuse(_raw):
+            raise ValueError("no")
+
+        monkeypatch.setattr(reader.lxml_html, "fromstring", refuse)
+        out = sanitize_reader_html('<p onclick="x()">Hello <b>there</b></p><script>x()</script>')
+        assert "<script" not in out and "onclick" not in out
+        assert out.startswith("<p>") and "Hello there x()" in out

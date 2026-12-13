@@ -10,7 +10,8 @@ NVIDIA driver. We register toolkit / pip / Ollama DLL dirs via
 ``os.add_dll_directory``. CUDA 13 is the wrong major.
 
 Weights are downloaded from Hugging Face https only
-(``validate_polish_download_url``). No invented SHA256. Cache lives in
+(``validate_polish_download_url``) and checked against the SHA-256 Hugging Face
+publishes for each file (``_MODEL_FILES``). Cache lives in
 ``~/.huaepub/nmt/`` and stays on this PC.
 """
 
@@ -43,15 +44,18 @@ _CUDA_TOOLKIT_ARCHIVE = "https://developer.nvidia.com/cuda-12-9-0-download-archi
 
 
 # Community CTranslate2 conversion of Helsinki-NLP/opus-mt-zh-en (CC-BY-4.0).
-# File list matches the HF repo; hashes are not published — do not invent them.
+# SHA-256 of each file as Hugging Face publishes it (read 2026-12-13 from the repo's tree API):
+# the LFS oid for the .spm files and model.bin; config.json and shared_vocabulary.json are not
+# in LFS, so theirs is the SHA-256 of the served file, whose git blob SHA-1 matched HF's oid.
+# If upstream changes a file, the download fails closed until these are updated.
 _HF_REPO = "https://huggingface.co/Sams200/opus-mt-zh-en/resolve/main"
-_MODEL_FILES = (
-    "config.json",
-    "shared_vocabulary.json",
-    "source.spm",
-    "target.spm",
-    "model.bin",
-)
+_MODEL_FILES = {
+    "config.json": "8f6496adfc930cbfecbe8281112197705c488fab47d34b4829b06d7f478909af",
+    "shared_vocabulary.json": "acbf13516c56af2bb78ebdb770c2e4648fd8232ddd17af75298119cbfa7ee33d",
+    "source.spm": "e27a3a1b539f4959ec72ea60e453f49156289f95d4e6000b29332efc45616203",
+    "target.spm": "6a881f4717cd7265f53fea54fd3dc689c767c05338fac7a4590f3088cb2d7855",
+    "model.bin": "0b10e4efdb4640ec30079cc51802e8a1a1fa730abdba559101bfc6797157541c",
+}
 _MODEL_DIRNAME = "opus-mt-zh-en"
 
 
@@ -133,17 +137,23 @@ def ensure_nmt_model(
             raise RuntimeError("Offline NMT download cancelled")
         log(f"Downloading Offline NMT model (~320 MB) into {dest}")
         from core.polish.serve import download_file
+        from core.security import verify_sha256
 
         try:
-            for name in _MODEL_FILES:
+            for name, digest in _MODEL_FILES.items():
                 if cancelled and cancelled():
                     raise RuntimeError("Offline NMT download cancelled")
                 path = dest / name
                 if path.is_file() and path.stat().st_size > 0:
-                    continue
+                    try:
+                        verify_sha256(path, digest)
+                        continue
+                    except ValueError:
+                        log(f"  {name} on disk does not match the published file; fetching it again…")
+                        path.unlink(missing_ok=True)
                 url = f"{_HF_REPO}/{name}"
                 log(f"  Fetching {name}…")
-                download_file(url, path, log=log)
+                download_file(url, path, log=log, expected_sha256=digest)
                 if not path.is_file() or path.stat().st_size <= 0:
                     raise RuntimeError(f"Offline NMT download produced an empty {name}")
             if not nmt_model_ready(dest):
