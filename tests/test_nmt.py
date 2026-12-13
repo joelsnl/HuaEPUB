@@ -18,7 +18,7 @@ def test_ensure_nmt_model_remembers_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(nmtmod, "nmt_model_dir", lambda: tmp_path / "opus")
     calls = []
 
-    def boom(url, path, log=None):
+    def boom(url, path, log=None, expected_sha256=None):
         calls.append(url)
         raise RuntimeError("Polish download host not allowed: us.aws.cdn.hf.co")
 
@@ -29,6 +29,30 @@ def test_ensure_nmt_model_remembers_failure(tmp_path, monkeypatch):
         nmtmod.ensure_nmt_model()
     assert len(calls) == 1
     assert nmtmod.nmt_download_failed()
+
+
+def test_every_nmt_file_is_downloaded_against_its_published_hash(tmp_path, monkeypatch):
+    import hashlib
+
+    dest = tmp_path / "opus"
+    dest.mkdir()
+    monkeypatch.setattr(nmtmod, "nmt_model_dir", lambda: dest)
+    good = b"verified bytes"
+    monkeypatch.setitem(nmtmod._MODEL_FILES, "config.json", hashlib.sha256(good).hexdigest())
+    (dest / "config.json").write_bytes(good)            # already right: kept
+    (dest / "source.spm").write_bytes(b"truncated")     # wrong: fetched again
+    fetched = {}
+
+    def fake_download(url, path, log=None, expected_sha256=None):
+        fetched[path.name] = expected_sha256
+        path.write_bytes(b"new")
+
+    monkeypatch.setattr("core.polish.serve.download_file", fake_download)
+    nmtmod.ensure_nmt_model(log=lambda _m: None)
+    assert "config.json" not in fetched
+    assert set(fetched) == set(nmtmod._MODEL_FILES) - {"config.json"}
+    for name, digest in fetched.items():
+        assert digest == nmtmod._MODEL_FILES[name] and len(digest) == 64
 
 
 def _dummy_model(tmp_path):
