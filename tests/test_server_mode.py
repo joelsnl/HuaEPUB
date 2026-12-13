@@ -361,6 +361,8 @@ def test_install_service_writes_a_unit_when_none_exists(tmp_path, monkeypatch):
     assert code == 0
     text = (dest / "huaepub.service").read_text(encoding="utf-8")
     assert "HUAEPUB_SERVICE=1" in text and "--headless" in text
+    assert "MemoryMax=85%" in text and "OOMPolicy=stop" in text
+    assert "Restart=on-failure" in text and "MemoryHigh" not in text
     again, message = host.install_user_service(
         roots=[dest], unit_dir=tmp_path / "other", runner=lambda cmd: (_ for _ in ()).throw(AssertionError(cmd)),
     )
@@ -1355,3 +1357,115 @@ def test_storage_endpoint_needs_sign_in(session):
         assert ram["total"] >= ram["free"] >= 0
         assert ram["used"] == ram["total"] - ram["free"]
         assert ram["level"] in ("ok", "low", "critical")
+
+
+def _interrupted_job(session, *, user_paused=False, urls=("https://example.com/b/1",)):
+    from core.download_job import save_job
+
+    save_job({"kind": "single", "title": "Half Done", "status": "paused",
+              "user_paused": user_paused,
+              "chapters": [{"url": u, "title": "c"} for u in urls],
+              "info": {"title": "Half Done", "source_url": "https://example.com/b"}},
+             session.data_dir)
+
+
+def test_headless_start_resumes_an_interrupted_download(session, monkeypatch):
+    from web import books
+    from web.tasks import TaskManager
+
+    manager = TaskManager(session, file_roots=lambda: [])
+    started = []
+    monkeypatch.setattr(books, "start_resume", lambda m: started.append(m) or "task")
+    logs = []
+    assert books.auto_resume_on_start(manager, log=logs.append) is None   # nothing saved
+    _interrupted_job(session)
+    assert books.auto_resume_on_start(manager, log=logs.append) == "task"
+    assert started == [manager]
+
+
+def test_headless_start_leaves_a_paused_download_paused(session, monkeypatch):
+    from web import books
+    from web.tasks import TaskManager
+
+    manager = TaskManager(session, file_roots=lambda: [])
+    monkeypatch.setattr(books, "start_resume", lambda m: pytest.fail("resumed a paused job"))
+    _interrupted_job(session, user_paused=True)
+    logs = []
+    assert books.auto_resume_on_start(manager, log=logs.append) is None
+    assert "paused" in logs[0]
+
+
+def test_headless_auto_resume_stops_after_tries_without_progress(session, monkeypatch):
+    """A job that hangs or crashes the server must not come back on every restart forever."""
+    from web import books
+    from web.tasks import TaskManager
+
+    manager = TaskManager(session, file_roots=lambda: [])
+    started = []
+    monkeypatch.setattr(books, "start_resume", lambda m: started.append(1) or "task")
+    _interrupted_job(session)
+    for _ in range(books.AUTO_RESUME_TRIES):
+        assert books.auto_resume_on_start(manager, log=lambda _m: None) == "task"
+    logs = []
+    assert books.auto_resume_on_start(manager, log=logs.append) is None
+    assert len(started) == books.AUTO_RESUME_TRIES and "no progress" in logs[0]
+
+    session.cache.put_chapter("https://example.com/b", "https://example.com/b/1", "c", "<p>x</p>")
+    assert books.auto_resume_on_start(manager, log=lambda _m: None) == "task"  # progress: retry
+
+    books.forget_auto_resume(session.data_dir)   # what a person's Resume does
+    assert not (session.data_dir / books.AUTO_RESUME_FILE).exists()
+
+
+def test_pause_is_remembered_but_a_shutdown_is_not_a_pause(session, tmp_path):
+    from core.download_job import load_job
+
+    ctrl = session.control
+    ctrl.data_dir = session.data_dir
+    ctrl.active_job = {"kind": "single", "title": "T", "chapters": []}
+    ctrl.persist_job(force=True, status="paused")          # shutdown / app close
+    job = load_job(session.data_dir)
+    assert job["status"] == "paused" and job["user_paused"] is False
+    ctrl.toggle_pause()
+    ctrl.persist_job(force=True)                            # the Pause button
+    assert load_job(session.data_dir)["user_paused"] is True
+    ctrl.toggle_pause()
+    ctrl.persist_job(force=True)
+    job = load_job(session.data_dir)
+    assert job["status"] == "running" and job["user_paused"] is False
+
+
+def test_manual_resume_resets_the_auto_resume_count(session, monkeypatch):
+    from web import books
+
+    ctx = _ctx(session)
+    c = _signed_in(ctx)
+    (session.data_dir / books.AUTO_RESUME_FILE).write_text('{"tries": 3}', encoding="utf-8")
+    monkeypatch.setattr(books, "start_resume", lambda m: type("T", (), {"id": "t1"})())
+    assert c.post("/api/resume", headers=H).status_code == 202
+    assert not (session.data_dir / books.AUTO_RESUME_FILE).exists()
+
+
+def test_browser_reader_keeps_only_a_window_of_a_long_epub(session):
+    from core.epub_builder import EPUBBuilder
+    from web.context import book_roots
+
+    url = "https://example.com/book/long"
+    books_dir = book_roots(session)[0]
+    books_dir.mkdir(parents=True, exist_ok=True)
+    epub = books_dir / "Long.epub"
+    chapters = [Chapter(title=f"Chapter {i}", url=f"{url}/{i}", content=f"<p>Text {i}.</p>")
+                for i in range(1, 13)]
+    EPUBBuilder().build(NovelInfo(title="Long", author="A", source_url=url), chapters, str(epub))
+    session.library_store.upsert_library(url, title="Long", chapter_count=12,
+                                         output_path=str(epub), epub_filename=epub.name)
+    ctx = _ctx(session)
+    c = _signed_in(ctx)
+    opened = c.post("/api/read/open", json={"url": url}, headers=H).json()
+    assert opened["kind"] == "epub"
+    assert all(ch["ready"] for ch in opened["chapters"])      # never "fetching from the site"
+    held = ctx.readers.get(opened["book_id"]).book
+    assert sum(1 for ch in held.chapters if ch.html) <= 3
+    far = c.get(f"/api/read/{opened['book_id']}/chapter/11").json()
+    assert "Text 12." in far["html"]
+    assert sum(1 for ch in held.chapters if ch.html) <= 5

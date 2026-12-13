@@ -482,6 +482,9 @@ def serve_headless() -> int:
     else:
         lines.append("Sign in with the server password.")
     _write_terminal("\n".join(lines))
+    from web.books import auto_resume_on_start
+
+    auto_resume_on_start(host.ctx.tasks, log=host.log)
     return serve_until_stopped(host, session, stopped, watch_updates=True)
 
 
@@ -562,6 +565,13 @@ def _unit_text() -> str:
         f"ExecStart={cmd}\n"
         "Restart=on-failure\n"
         "RestartSec=3\n"
+        # A share of RAM, so one unit fits a Pi Zero 2 W and a desktop. Past it the
+        # kernel kills HuaEPUB inside its own cgroup (not sshd or the desktop), OOMPolicy
+        # stops the unit cleanly and Restart=on-failure brings it back (an OOM stop counts
+        # as a failure). No MemoryHigh: its throttling looks exactly like a frozen app.
+        "MemoryMax=85%\n"
+        "OOMPolicy=stop\n"
+        "TimeoutStopSec=25\n"
         "\n"
         "[Install]\n"
         "WantedBy=default.target\n"

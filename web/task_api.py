@@ -102,6 +102,7 @@ def build_router(ctx: ServerContext) -> APIRouter:
             task = books.start_resume(ctx.tasks)
         except books.ResumeError as exc:
             return JSONResponse({"error": "cannot_resume", "detail": str(exc)}, status_code=400)
+        books.forget_auto_resume(session.data_dir)
         return JSONResponse({"task_id": task.id}, status_code=202)
 
     @r.post("/api/resume/discard")
