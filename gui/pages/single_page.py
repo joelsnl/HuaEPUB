@@ -181,3 +181,20 @@ class SinglePage(QWidget):
 
     def set_url(self, url: str):
         self.url_edit.setText(url)
+
+    def reset(self):
+        """Clear the form after a finished download, ready for the next novel."""
+        self.url_edit.clear()
+        self.novel_info = None
+        self.chapters = []
+        self.parser = None
+        self.translated_title = None
+        self.title_label.setText("Title: -")
+        self.author_label.setText("Author: -")
+        self.chapters_label.setText("Chapters: 0")
+        self.eng_title_label.setText("English Title: -")
+        self.cover_label.setText("No Cover")
+        self.cover_label.setPixmap(QPixmap())
+        self.tree.clear()
+        self.selected_label.setText("Selected: 0")
+        self.read_btn.setEnabled(False)

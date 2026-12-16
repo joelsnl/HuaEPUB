@@ -503,6 +503,7 @@ class MainWindow(
                 title=self.single.translated_title or ((info.title if info else "") or ""),
                 extra_chapters=self.single.chapters,
             )
+        self.single.reset()
 
     @Slot()
     def _download_cancelled(self):
@@ -646,6 +647,7 @@ class MainWindow(
         self._finish_worker_later()
         if want_preview:
             self._preview_multi_epubs(books)
+        self.multi.clear()
 
     # ------------------------------------------------------------------
     # Library
