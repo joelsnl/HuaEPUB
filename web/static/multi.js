@@ -5,6 +5,7 @@
 
   var rows = [];          // last lookup rows: {url, preview_id, title, title_en, chapters, status, error}
   var lookupTask = null;  // id of the lookup this tab started
+  var clearedTask = null; // id of the last finished multi build whose form we cleared
 
   function draw(list, kind) {
     var body = $('multi-rows');
@@ -58,6 +59,12 @@
       setText('multi-note', t.message || '');
     } else if (t && t.kind === 'multi' && t.state === 'done') {
       setText('multi-note', 'Finished. The books are in your Library; download them from the bar above.');
+      if (t.id !== clearedTask) {
+        clearedTask = t.id;
+        $('multi-urls').value = '';
+        rows = [];
+        try { localStorage.removeItem('huaepub-multi'); } catch (e) { /* ignore */ }
+      }
     } else if (!busy) {
       setText('multi-note', ready ? 'Ready to build. Each book goes into your Library.' : '');
     }

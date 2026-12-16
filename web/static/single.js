@@ -176,7 +176,7 @@
     }
     show('btn-read-preview', hasBook);
     show($('book-full').querySelector('.range'), hasBook);
-    $('url').disabled = !(s === 'idle' || s === 'preview' || s === 'error' || s === 'cancelled');
+    $('url').disabled = !(s === 'idle' || s === 'preview' || s === 'error' || s === 'cancelled' || s === 'done');
     $('btn-look').disabled = $('url').disabled;
     $('from').disabled = $('to').disabled = s !== 'preview';
     document.querySelectorAll('input[name="save"]').forEach(function (e) { e.disabled = busy; });
@@ -256,6 +256,12 @@
   // ---------- actions ----------
   function look(ev) {
     if (ev) ev.preventDefault();
+    if (state === 'done' || state === 'error' || state === 'cancelled') {
+      var old = H.state().task;
+      if (old) hiddenTask = old.id;
+      fileHandle = null;
+      lastFiles = [];
+    }
     var url = $('url').value.trim();
     if (!/^https?:\/\/[^\s\/]+\.[^\s\/]+/i.test(url)) {
       preview = null; state = 'error'; localLine = H.ERRORS.blocked_url; render(null);
